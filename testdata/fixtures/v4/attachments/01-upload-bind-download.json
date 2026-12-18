@@ -1,0 +1,1057 @@
+{
+  "kind": "pack",
+  "pack": "attachments/01-upload-bind-download",
+  "fixturesVersion": "4.4.1",
+  "protocol": 4,
+  "phase": "P1",
+  "given": ["seed/base"],
+  "precondition": {
+    "load": "seed/base.json",
+    "config": {
+      "files.attachmentQuotaBytes": 1073741824,
+      "files.attachmentPendingTtlMs": 3600000,
+      "files.fileMaxBytes": 104857600
+    },
+    "note": "seed 后 c1(dm_user acc0000000001/acc0000000002, lastSeq=3→m1..m3) 与 c2(dm_agent acc0000000001/a1, lastSeq=4→m4..m7)；本 pack 新消息从 m8/seq4(c1)、m9/seq5(c2) 起。文件 id 非固定 32hex，用 capture 取响应 id；响应字节用 expectBodySha256 断言（草案 §12）。"
+  },
+  "description": "聊天附件全链路（草案 §9.1–§9.2 / 06 §3–§4）：裸字节上传（pending、usage、expiresAt、mime 由扩展名决定）→ 绑定消息（服务端回填 name/size/mime、attached、事务失败保持 pending）→ 下载授权（属主/会话成员 200、非成员/过期/删除 404、?token= 401、无 Range）→ 取消 pending / attached 409 → 配额与上限 413。",
+  "attachmentsContract": {
+    "uploadEndpoint": "POST /attachments",
+    "auth": "Bearer 头；post-upload 同账号全部设备可下载 pending",
+    "requiredHeaders": ["Authorization", "X-File-Name", "Content-Length"],
+    "bodyEncoding": "raw-bytes（非 multipart）",
+    "maxFileBytes": 104857600,
+    "accountQuotaBytes": 1073741824,
+    "pendingTtlMs": 3600000,
+    "maxAttachmentsPerMessage": 10,
+    "statusEnum": ["pending", "attached"],
+    "fileIdPattern": "^[0-9a-f]{32}$",
+    "downloadAuthorization": ["owner", "attached 时引用消息所在会话的当前成员"],
+    "queryTokenIgnored": true,
+    "rangeSupported": false,
+    "downloadHeaders": {
+      "Accept-Ranges": "none",
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Content-DispositionPrefix": "attachment; filename*=UTF-8''"
+    },
+    "deleteAttachedConflictReason": "attachment_in_use",
+    "alreadyUsedConflictReason": "attachment_already_used"
+  },
+  "cases": [
+    {
+      "name": "upload-pending-ok",
+      "tags": ["P1", "attachments", "upload"],
+      "request": {
+        "method": "POST",
+        "path": "/attachments",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "report-2026.pdf",
+          "Content-Length": "170"
+        },
+        "bodyBase64": "JVBERi0xLjQKJSBwb2QtdjQgYXR0YWNobWVudCBmaXh0dXJlCjEgMCBvYmoKPDwgL1R5cGUgL0NhdGFsb2cgL1BhZ2VzIDIgMCBSID4+CmVuZG9iagoyIDAgb2JqCjw8IC9UeXBlIC9QYWdlcyAvS2lkcyBbXSAvQ291bnQgMCA+PgplbmRvYmoKdHJhaWxlcgo8PCAvUm9vdCAxIDAgUiA+PgolJUVPRgo="
+      },
+      "capture": {
+        "attachmentId": "json.file.id"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "file": {
+            "name": "report-2026.pdf",
+            "size": 170,
+            "mime": "application/pdf",
+            "status": "pending",
+            "createdAt": "$now",
+            "expiresAt": "$now+3600000"
+          },
+          "usage": {
+            "usedBytes": 170,
+            "quotaBytes": 1073741824,
+            "fileCount": 1
+          }
+        },
+        "jsonKeys": {
+          "required": ["ok", "file", "usage"],
+          "optional": []
+        }
+      },
+      "asserts": [
+        "json.file.id =~ /^[0-9a-f]{32}$/",
+        "json.file.createdAt >= $now-5000 && json.file.createdAt <= $now+5000",
+        "json.file.expiresAt >= $now+3595000 && json.file.expiresAt <= $now+3605000",
+        "absent(json.file.url)"
+      ],
+      "notes": "裸字节上传（非 multipart）；X-File-Name 与 Content-Length 必填。mime 只由扩展名白名单决定（.pdf→application/pdf），不信任请求 Content-Type。上传即 pending、计入配额并内联回 usage（客户端无需额外请求）、expiresAt=createdAt+60min（仅 pending 有意义）。"
+    },
+    {
+      "name": "upload-percent-encoded-file-name",
+      "tags": ["P1", "attachments", "upload"],
+      "request": {
+        "method": "POST",
+        "path": "/attachments",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "%E5%AD%A3%E5%BA%A6%E6%8A%A5%E5%91%8A.pdf",
+          "Content-Length": "113"
+        },
+        "bodyBase64": "JVBERi0xLjQKJSBwb2QtdjQgZHJpdmUgZml4dHVyZQozIDAgb2JqCjw8IC9UeXBlIC9NZXRhZGF0YSAvU3VidHlwZSAvWE1MID4+CnN0cmVhbQo8cG9kLz4KZW5kc3RyZWFtCmVuZG9iagolJUVPRgo="
+      },
+      "capture": {
+        "attachmentId2": "json.file.id"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "file": {
+            "name": "季度报告.pdf",
+            "size": 113,
+            "mime": "application/pdf",
+            "status": "pending"
+          },
+          "usage": {
+            "usedBytes": 283,
+            "fileCount": 2
+          }
+        }
+      },
+      "asserts": [
+        "json.file.id != ${attachmentId}",
+        "json.file.id =~ /^[0-9a-f]{32}$/"
+      ],
+      "notes": "X-File-Name 走 UTF-8 percent-encoding，服务端只解码一次后作为显示名回显；usage 为账号全部 pending+attached 字节累计。文件名永不参与磁盘路径。"
+    },
+    {
+      "name": "upload-content-type-ignored",
+      "tags": ["P1", "attachments", "upload"],
+      "request": {
+        "method": "POST",
+        "path": "/attachments",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "pixel.pdf",
+          "Content-Type": "text/html",
+          "Content-Length": "3"
+        },
+        "bodyBase64": "AAEC"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "file": {
+            "name": "pixel.pdf",
+            "size": 3,
+            "mime": "application/pdf"
+          }
+        }
+      },
+      "asserts": [
+        "json.usage.fileCount == 3"
+      ],
+      "notes": "mime 不信任请求 Content-Type，只由扩展名白名单决定；同一扩展名不同内容也不改变 mime（本 case 的 body 不是 PDF 但 mime 仍是 application/pdf）。"
+    },
+    {
+      "name": "upload-unknown-extension-octet-stream",
+      "tags": ["P1", "attachments", "upload"],
+      "request": {
+        "method": "POST",
+        "path": "/attachments",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "mystery.poddata",
+          "Content-Length": "3"
+        },
+        "bodyBase64": "AAEC"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "file": {
+            "mime": "application/octet-stream"
+          }
+        }
+      },
+      "notes": "扩展名不在 mime 白名单 → application/octet-stream（06 §3.3）；本 case 的 pending 附件留给后续 usage 断言计数。"
+    },
+    {
+      "name": "upload-missing-file-name",
+      "tags": ["P1", "attachments", "upload", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/attachments",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "Content-Length": "3"
+        },
+        "bodyBase64": "AAEC"
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_request"
+        },
+        "details": {
+          "reason": "missing_file_name"
+        }
+      },
+      "asserts": [
+        "has(json.details.field)",
+        "absent(json.file)"
+      ],
+      "notes": "缺 X-File-Name → 400 invalid_request + details.reason=missing_file_name（06 §4.2）；details.field 的具体取值未冻结，只断言存在（README §9 待补项）。上传失败不得留下元数据行。"
+    },
+    {
+      "name": "upload-missing-content-length",
+      "tags": ["P1", "attachments", "upload", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/attachments",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "chunked.txt"
+        },
+        "bodyBase64": "AAEC"
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_request"
+        },
+        "details": {
+          "reason": "content_length_required"
+        }
+      },
+      "asserts": [
+        "has(json.details.field)"
+      ],
+      "notes": "v4 收紧：缺 Content-Length（chunked）→ 400 invalid_request + details.reason=content_length_required（06 §3.4）；不再走 v3 的「读完丢弃再 413」兼容路径。"
+    },
+    {
+      "name": "upload-unauthenticated",
+      "tags": ["P1", "attachments", "upload", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/attachments",
+        "headers": {
+          "X-File-Name": "noauth.txt",
+          "Content-Length": "3"
+        },
+        "bodyBase64": "AAEC"
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_token"
+        }
+      },
+      "notes": "鉴权先于参数校验：无 token → 401 invalid_token（不是 400）；同账号所有端点缺/坏 token 统一此码（草案 §1.5）。"
+    },
+    {
+      "name": "upload-too-large-single-file",
+      "tags": ["P1", "attachments", "upload", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/attachments",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "big.bin"
+        },
+        "bodySynthetic": {
+          "length": 104857601
+        }
+      },
+      "expect": {
+        "status": 413,
+        "ok": false,
+        "json": {
+          "code": "too_large"
+        },
+        "details": {
+          "limitBytes": 104857600
+        }
+      },
+      "notes": "每文件上限 100 MiB=104857600；104857601 → 413 too_large + details.limitBytes（与配额不足的 413 quota_exceeded 区分）。服务端按 Content-Length 预判，不读 body。"
+    },
+    {
+      "name": "bind-chat-attachment-to-c1",
+      "tags": ["P1", "attachments", "messages", "binding"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c1/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-att-0001",
+          "text": "发你一份报告",
+          "attachments": [
+            {
+              "kind": "chat",
+              "id": "${attachmentId}"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "duplicate": false,
+          "message": {
+            "messageId": "m8",
+            "conversationId": "c1",
+            "seq": 4,
+            "sender": {
+              "kind": "account",
+              "id": "acc0000000001",
+              "name": "阿岚"
+            },
+            "text": "发你一份报告",
+            "attachments": [
+              {
+                "kind": "chat",
+                "id": "${attachmentId}",
+                "name": "report-2026.pdf",
+                "size": 170,
+                "mime": "application/pdf"
+              }
+            ]
+          }
+        }
+      },
+      "asserts": [
+        "json.message.attachments.length == 1",
+        "absent(json.message.attachments[0].url)",
+        "absent(json.message.attachments[0].status)"
+      ],
+      "notes": "绑定：客户端只提交引用 {kind,id}，服务端按 kind 查 store 并回填 name/size/mime（客户端自报同名字段忽略）；绑定与消息落库同事务，成功后附件转 attached；消息响应不含下载 URL/内部 status。"
+    },
+    {
+      "name": "download-attached-by-owner",
+      "tags": ["P1", "attachments", "download"],
+      "request": {
+        "method": "GET",
+        "path": "/attachments/${attachmentId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/pdf",
+          "Content-Length": "170",
+          "Content-Disposition": "/^attachment; filename\\*=UTF-8''report-2026\\.pdf$/",
+          "Accept-Ranges": "none",
+          "Cache-Control": "private, no-store",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "expectBodySha256": "be7768328071bc7e253c5b01e780b5875fbf54577f3d6582e914e089493d9e36"
+      },
+      "notes": "属主下载 attached 附件 200：headers 断言 Content-Type/Content-Length/Content-Disposition(RFC 5987 percent-encoded 清洗名)/Accept-Ranges:none/Cache-Control/nosniff；响应字节 sha256 与上传字节一致（无转码）。headers 值支持 /regex/。"
+    },
+    {
+      "name": "download-attached-by-session-member",
+      "tags": ["P1", "attachments", "download", "authorization"],
+      "request": {
+        "method": "GET",
+        "path": "/attachments/${attachmentId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "none",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "expectBodySha256": "be7768328071bc7e253c5b01e780b5875fbf54577f3d6582e914e089493d9e36"
+      },
+      "notes": "授权②：attached 附件可被「引用消息所在会话的当前成员」下载——acc0000000002 是 c1 成员 → 200（v4 跨账号 DM 必需，v3 只合同账号）。"
+    },
+    {
+      "name": "download-query-token-rejected",
+      "tags": ["P1", "attachments", "download", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/attachments/${attachmentId}?token=${token_acc0000000002}"
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_token"
+        }
+      },
+      "notes": "所有下载端点只接受 Authorization 头；query 中的 ?token= 一律忽略并按未认证处理（401 invalid_token，草案 §9.1 冻结，不复用 v3 的 ?token=）。"
+    },
+    {
+      "name": "download-range-header-ignored",
+      "tags": ["P1", "attachments", "download"],
+      "request": {
+        "method": "GET",
+        "path": "/attachments/${attachmentId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "Range": "bytes=0-3"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "none",
+          "Content-Length": "170"
+        },
+        "expectBodySha256": "be7768328071bc7e253c5b01e780b5875fbf54577f3d6582e914e089493d9e36"
+      },
+      "notes": "v4.0 不支持 Range/206/断点续传/HEAD：带 Range 仍整传 200 + Accept-Ranges:none；客户端下载完成用 Content-Length 与 size 自检。"
+    },
+    {
+      "name": "download-invalid-id-404",
+      "tags": ["P1", "attachments", "download", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/attachments/not-a-valid-id",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        },
+        "details": {
+          "resource": "attachment"
+        }
+      },
+      "notes": "路径 id 非 32hex → 404 not_found（不得 500）；id 非法与不存在不可区分（防枚举）。"
+    },
+    {
+      "name": "bind-chat-attachment-to-c2",
+      "tags": ["P1", "attachments", "messages", "binding"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c2/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-att-0002",
+          "text": "第二个附件在私聊里",
+          "attachments": [
+            {
+              "kind": "chat",
+              "id": "${attachmentId2}"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "duplicate": false,
+          "message": {
+            "messageId": "m9",
+            "conversationId": "c2",
+            "seq": 5,
+            "attachments": [
+              {
+                "kind": "chat",
+                "id": "${attachmentId2}",
+                "name": "季度报告.pdf",
+                "size": 113,
+                "mime": "application/pdf"
+              }
+            ]
+          }
+        }
+      },
+      "notes": "第二个附件绑定到 c2(dm_agent acc0000000001/a1)；c2 成员只有 acc0000000001 与 a1，供下一 case 断言「非成员 404」。"
+    },
+    {
+      "name": "download-attached-by-nonmember-404",
+      "tags": ["P1", "attachments", "download", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/attachments/${attachmentId2}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        },
+        "details": {
+          "resource": "attachment"
+        }
+      },
+      "asserts": [
+        "json.details.reason =~ /^(expired|deleted|missing)$/"
+      ],
+      "notes": "acc0000000002 不是 c2 成员且非属主 → 404 not_found（不返回 403，防 id 枚举）；details.reason 属于 06 §4.4 冻结枚举 {expired,deleted,missing}，本场景应为 missing。"
+    },
+    {
+      "name": "upload-pending-for-delete",
+      "tags": ["P1", "attachments", "upload"],
+      "request": {
+        "method": "POST",
+        "path": "/attachments",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "to-delete.txt",
+          "Content-Length": "44"
+        },
+        "bodyBase64": "UG9kIHY0IGRyaXZlIGZpeHR1cmU6IG5vdGVzIGZvciBQMSBiYXRjaCAyLgo="
+      },
+      "capture": {
+        "attachmentId3": "json.file.id"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "file": {
+            "name": "to-delete.txt",
+            "size": 44,
+            "mime": "text/plain; charset=utf-8",
+            "status": "pending"
+          }
+        }
+      },
+      "notes": "第三个附件：先验证 pending 属主下载，再验证 DELETE 取消 + 删除后 404。"
+    },
+    {
+      "name": "download-pending-by-owner",
+      "tags": ["P1", "attachments", "download"],
+      "request": {
+        "method": "GET",
+        "path": "/attachments/${attachmentId3}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Content-Length": "44",
+          "Content-Disposition": "/^attachment; filename\\*=UTF-8''to-delete\\.txt$/",
+          "Accept-Ranges": "none"
+        },
+        "expectBodySha256": "97c68f529a9a849aef0447eb0549e80e211e28307ecfb37044857e14613456bb"
+      },
+      "notes": "pending 附件可被属主账号全部设备下载（本 case 用 d1）；下载不改变生命周期（v3 的「下载后延迟删除」已取消）。"
+    },
+    {
+      "name": "download-pending-by-other-account-404",
+      "tags": ["P1", "attachments", "download", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/attachments/${attachmentId3}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        },
+        "details": {
+          "resource": "attachment"
+        }
+      },
+      "notes": "pending 附件只有属主可下载；非属主（即使同账号其他设备以外）一律 404。"
+    },
+    {
+      "name": "delete-pending-ok",
+      "tags": ["P1", "attachments", "delete"],
+      "request": {
+        "method": "DELETE",
+        "path": "/attachments/${attachmentId3}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true
+      },
+      "asserts": [
+        "absent(json.file)"
+      ],
+      "notes": "pending → DELETE 200 并立即释放字节/配额（客户端取消发送、上传后校验失败时使用）。"
+    },
+    {
+      "name": "download-deleted-404",
+      "tags": ["P1", "attachments", "download", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/attachments/${attachmentId3}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        },
+        "details": {
+          "resource": "attachment"
+        }
+      },
+      "asserts": [
+        "json.details.reason =~ /^(expired|deleted|missing)$/"
+      ],
+      "notes": "删除后一律 404 not_found（reason 取 deleted）；即使属主也不可见。"
+    },
+    {
+      "name": "delete-attached-conflict-409",
+      "tags": ["P1", "attachments", "delete", "negative"],
+      "request": {
+        "method": "DELETE",
+        "path": "/attachments/${attachmentId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "conflict"
+        },
+        "details": {
+          "reason": "attachment_in_use"
+        }
+      },
+      "notes": "attached 附件生命周期归消息：DELETE → 409 conflict + reason=attachment_in_use（06 §4.5）；不能由客户端单独取消。"
+    },
+    {
+      "name": "reuse-attached-attachment-409",
+      "tags": ["P1", "attachments", "binding", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c1/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-att-0003",
+          "text": "重复使用已绑定附件",
+          "attachments": [
+            {
+              "kind": "chat",
+              "id": "${attachmentId}"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "conflict"
+        },
+        "details": {
+          "reason": "attachment_already_used"
+        }
+      },
+      "notes": "chat 附件必须为 pending；已 attached → 409 conflict + reason=attachment_already_used（06 §4.7 校验顺序：kind → 存在/属主 → pending → 重复 → 数量）。"
+    },
+    {
+      "name": "bind-nonexistent-attachment-404",
+      "tags": ["P1", "attachments", "binding", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c1/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-att-0004",
+          "text": "引用不存在的附件",
+          "attachments": [
+            {
+              "kind": "chat",
+              "id": "00000000000000000000000000000000"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        },
+        "details": {
+          "resource": "attachment"
+        }
+      },
+      "notes": "不存在的附件 id → 404 not_found（resource=attachment）；非法/过期/不存在同口径。"
+    },
+    {
+      "name": "bind-other-account-attachment-404",
+      "tags": ["P1", "attachments", "binding", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c1/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        },
+        "json": {
+          "clientMsgId": "cmid-att-0005",
+          "text": "引用别人的附件",
+          "attachments": [
+            {
+              "kind": "chat",
+              "id": "${attachmentId2}"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        },
+        "details": {
+          "resource": "attachment"
+        }
+      },
+      "notes": "附件属主必须是发送者：acc0000000002 引用 acc0000000001 的附件 → 404（资源存在性不泄露）。"
+    },
+    {
+      "name": "bind-duplicate-attachment-in-one-message-400",
+      "tags": ["P1", "attachments", "binding", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/attachments",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "dup.txt",
+          "Content-Length": "44"
+        },
+        "bodyBase64": "UG9kIHY0IGRyaXZlIGZpeHR1cmU6IG5vdGVzIGZvciBQMSBiYXRjaCAyLgo="
+      },
+      "capture": {
+        "attachmentId4": "json.file.id"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "file": {
+            "status": "pending"
+          }
+        }
+      },
+      "notes": "为下一 case 准备一个 pending 附件（同消息重复 id 校验在 pending 校验之后，故必须先是一个合法 pending 附件）。"
+    },
+    {
+      "name": "bind-duplicate-attachment-id-400",
+      "tags": ["P1", "attachments", "binding", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c1/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-att-0006",
+          "text": "同一条消息重复引用",
+          "attachments": [
+            {
+              "kind": "chat",
+              "id": "${attachmentId4}"
+            },
+            {
+              "kind": "chat",
+              "id": "${attachmentId4}"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_request"
+        },
+        "details": {
+          "reason": "duplicate_attachment"
+        }
+      },
+      "notes": "同一条消息内重复 id → 400 invalid_request + reason=duplicate_attachment（06 §4.7）；失败后附件保持 pending。"
+    },
+    {
+      "name": "bind-failed-send-keeps-attachment-pending",
+      "tags": ["P1", "attachments", "binding", "transaction"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c1/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-att-0007",
+          "text": "引用跨会话消息",
+          "attachments": [
+            {
+              "kind": "chat",
+              "id": "${attachmentId4}"
+            }
+          ],
+          "replyTo": {
+            "messageId": "m4",
+            "seq": 1
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_reply"
+        }
+      },
+      "notes": "m4 属于 c2、不在 c1 → 400 invalid_reply；消息校验失败时附件必须保持 pending（绑定与消息落库同事务，失败即回滚）。"
+    },
+    {
+      "name": "bind-after-failed-send-succeeds",
+      "tags": ["P1", "attachments", "binding", "transaction"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c1/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-att-0008",
+          "text": "重试绑定",
+          "attachments": [
+            {
+              "kind": "chat",
+              "id": "${attachmentId4}"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "duplicate": false,
+          "message": {
+            "messageId": "m10",
+            "conversationId": "c1",
+            "seq": 5,
+            "attachments": [
+              {
+                "kind": "chat",
+                "id": "${attachmentId4}",
+                "name": "dup.txt",
+                "size": 44,
+                "mime": "text/plain; charset=utf-8"
+              }
+            ]
+          }
+        }
+      },
+      "notes": "上一 case 失败后附件仍 pending，故本 case 能成功绑定（若已误置 attached，会得到 409 attachment_already_used）→ 事务回滚契约的强断言。c1 现有 m8(seq4) → 本消息 m10/seq5。"
+    },
+    {
+      "name": "attachments-usage-account-sum",
+      "tags": ["P1", "attachments", "usage"],
+      "request": {
+        "method": "GET",
+        "path": "/attachments/usage",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "usage": {
+            "usedBytes": 333,
+            "quotaBytes": 1073741824,
+            "fileCount": 5
+          }
+        }
+      },
+      "asserts": [
+        "json.usage.usedBytes == 333",
+        "json.usage.quotaBytes == 1073741824"
+      ],
+      "notes": "此时账号 acc0000000001 的附件：attached 3 个（report-2026.pdf 170 + 季度报告.pdf 113 + dup.txt 44 = 327）+ pending 2 个（pixel.pdf 3 + mystery.poddata 3 = 6）= 333 字节 / 5 个文件（to-delete.txt 已 DELETE 释放）。usedBytes 为 pending+attached 之和、不含网盘；quotaBytes 为账号附件配额 1 GiB。"
+    },
+    {
+      "name": "upload-pending-for-expiry",
+      "tags": ["P1", "attachments", "upload"],
+      "request": {
+        "method": "POST",
+        "path": "/attachments",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "will-expire.txt",
+          "Content-Length": "44"
+        },
+        "bodyBase64": "UG9kIHY0IGRyaXZlIGZpeHR1cmU6IG5vdGVzIGZvciBQMSBiYXRjaCAyLgo="
+      },
+      "capture": {
+        "expiryAttachmentId": "json.file.id"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "file": {
+            "name": "will-expire.txt",
+            "status": "pending",
+            "expiresAt": "$now+3600000"
+          }
+        }
+      },
+      "notes": "为过期下载用例准备的 pending 附件（expiresAt=createdAt+60min）；本 case 之后仍有 bind-too-many/quota 用例，故不依赖 usage 精确值。"
+    },
+    {
+      "name": "download-expired-pending-404",
+      "tags": ["P1", "attachments", "download", "negative", "requiresTestHook"],
+      "mocks": {
+        "clockMs": "$now+3660000"
+      },
+      "request": {
+        "method": "GET",
+        "path": "/attachments/${expiryAttachmentId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        },
+        "details": {
+          "resource": "attachment",
+          "reason": "expired"
+        }
+      },
+      "notes": "pending 附件 TTL 60min：requiresTestHook 把服务端时钟推进 $now+3660000（>60min）后，属主下载也 404 not_found + details.reason=expired（06 §4.4 冻结枚举）；过期即退出配额、终态不可恢复。"
+    },
+    {
+      "name": "bind-too-many-attachments-400",
+      "tags": ["P1", "attachments", "binding", "negative", "requiresTestHook"],
+      "setup": {
+        "action": "createPendingAttachments",
+        "accountId": "acc0000000001",
+        "size": 1,
+        "attachmentIds": [
+          "a1000000000000000000000000000001",
+          "a1000000000000000000000000000002",
+          "a1000000000000000000000000000003",
+          "a1000000000000000000000000000004",
+          "a1000000000000000000000000000005",
+          "a1000000000000000000000000000006",
+          "a1000000000000000000000000000007",
+          "a1000000000000000000000000000008",
+          "a1000000000000000000000000000009",
+          "a100000000000000000000000000000a",
+          "a100000000000000000000000000000b"
+        ]
+      },
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c1/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-att-0009",
+          "text": "十一条附件",
+          "attachments": [
+            { "kind": "chat", "id": "a1000000000000000000000000000001" },
+            { "kind": "chat", "id": "a1000000000000000000000000000002" },
+            { "kind": "chat", "id": "a1000000000000000000000000000003" },
+            { "kind": "chat", "id": "a1000000000000000000000000000004" },
+            { "kind": "chat", "id": "a1000000000000000000000000000005" },
+            { "kind": "chat", "id": "a1000000000000000000000000000006" },
+            { "kind": "chat", "id": "a1000000000000000000000000000007" },
+            { "kind": "chat", "id": "a1000000000000000000000000000008" },
+            { "kind": "chat", "id": "a1000000000000000000000000000009" },
+            { "kind": "chat", "id": "a100000000000000000000000000000a" },
+            { "kind": "chat", "id": "a100000000000000000000000000000b" }
+          ]
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_request"
+        },
+        "details": {
+          "reason": "too_many_attachments"
+        }
+      },
+      "notes": "单条消息附件上限 10（A4）：11 个合法 pending 引用 → 400 invalid_request + reason=too_many_attachments。requiresTestHook：setup 批量造 11 个 pending 附件；不可执行时只按 status+code 静态对拍。"
+    },
+    {
+      "name": "upload-quota-exceeded-413",
+      "tags": ["P1", "attachments", "upload", "negative", "requiresTestHook"],
+      "setup": {
+        "action": "fillAttachmentQuota",
+        "accountId": "acc0000000001"
+      },
+      "request": {
+        "method": "POST",
+        "path": "/attachments",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "quota.bin"
+        },
+        "bodySynthetic": {
+          "length": 104857600
+        }
+      },
+      "expect": {
+        "status": 413,
+        "ok": false,
+        "json": {
+          "code": "quota_exceeded"
+        },
+        "details": {
+          "scope": "attachments",
+          "quotaBytes": 1073741824
+        }
+      },
+      "asserts": [
+        "has(json.details.usedBytes)"
+      ],
+      "notes": "单文件 100 MiB 本身合法，但账号附件配额（1 GiB）已满 → 413 quota_exceeded（不是 too_large）；details.scope=attachments + usedBytes/quotaBytes。判定顺序：Content-Length 单文件上限 → 配额（06 §6.2）。requiresTestHook：setup 填满配额；不可执行时只按 status+code 静态对拍。"
+    }
+  ]
+}

@@ -1,0 +1,3734 @@
+{
+  "kind": "pack",
+  "pack": "auth/02-register-login",
+  "fixturesVersion": "4.4.1",
+  "protocol": 4,
+  "phase": "P1",
+  "given": [],
+  "description": "登录与设备信任 v0.4 / fixtures 4.4.0：注册（recoveryPubkey + 持有证明、响应不含恢复码）→ 设备密钥挑战登录（canonical 含 role）→ 密码 + 设备签名登录（/auth/login/password）→ token 轮换/登出；新设备 pending 全链路（创建/SSE created/轮询/列表/批准/幂等/SSE resolved/新设备登录、拒绝/终态 409、requestToken 幂等轮换、pending 上限）；设备列表 roles/fingerprint；恢复种子找回闭环（旧私钥签名、旧种子/旧 token/旧密码失效、新种子二次找回、失败不改状态）；固定时钟/nonce 的逐字节 replay。签名由 harness 用公开测试 seed 现算（signWith）。cases 在同一 pack 内按顺序执行，captures 跨 case 可见。",
+  "cases": [
+    {
+      "name": "info-public",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/info"
+      },
+      "capture": {
+        "serverTime": "json.serverTime"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "protocol": 4,
+          "registrationMode": "open",
+          "serverTime": "$now",
+          "maxDevicesPerAccount": 10,
+          "limits": {
+            "fileMaxBytes": 104857600,
+            "attachmentQuotaBytes": 1073741824,
+            "attachmentPendingTtlMs": 3600000,
+            "driveFileMaxBytes": 104857600,
+            "driveQuotaBytes": 1073741824,
+            "maxAttachmentsPerMessage": 10,
+            "driveListLimit": {
+              "default": 50,
+              "max": 200
+            }
+          }
+        }
+      },
+      "asserts": [
+        "json.protocol == 4",
+        "json.serverTime >= $now-5000 && json.serverTime <= $now+5000",
+        "has(json.name)",
+        "has(json.version)"
+      ],
+      "notes": "字段与 P1 冻结结构见草案 §10.1；本 case 捕获 serverTime 供恢复公钥持有证明的 at 使用（v0.4 §3.2/§11 客户端用 /info.serverTime 校正时钟）。"
+    },
+    {
+      "name": "readyz-public",
+      "tags": [
+        "P1",
+        "auth",
+        "ops"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/readyz"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true
+      },
+      "asserts": [
+        "json.checks.length == 7",
+        "json.checks[0].name == \"db\"",
+        "json.checks[1].name == \"schema\"",
+        "json.checks[2].name == \"dataDir\"",
+        "json.checks[3].name == \"disk\"",
+        "json.checks[4].name == \"wal\"",
+        "json.checks[5].name == \"backup\"",
+        "json.checks[6].name == \"sse\""
+      ],
+      "notes": "本机/内网公开、不鉴权；只读探测；失败 503 unavailable + checks[]；顺序固定（草案 §10.1，N2 #1）。"
+    },
+    {
+      "name": "register-success",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/register",
+        "json": {
+          "password": "correct-horse-9",
+          "nickname": "新用户",
+          "recoveryPubkey": "JnjAsAFZfVs1OegbxtQvMuaZxf66HN5XvQuVeDw0Fq4",
+          "recoveryProof": {
+            "at": "${serverTime}"
+          },
+          "device": {
+            "pubkey": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+            "platform": "windows"
+          }
+        }
+      },
+      "signWith": {
+        "seedHex": "21a03676aefc600fafa55932c2ae1b8ad77ef670e52a9b6025030f208f9a8da5",
+        "canonical": "pod-v4-recovery-proof\nJnjAsAFZfVs1OegbxtQvMuaZxf66HN5XvQuVeDw0Fq4\n${serverTime}",
+        "inject": "request.json.recoveryProof.signature"
+      },
+      "capture": {
+        "regToken": "json.token",
+        "accountId": "json.accountId"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "deviceId": "d1",
+          "role": "app",
+          "account": {
+            "nickname": "新用户",
+            "avatar": ""
+          },
+          "serverTime": "$now"
+        }
+      },
+      "asserts": [
+        "json.accountId =~ /^[0-9abcdefghjkmnpqrstvwxyz]{13}$/",
+        "json.account.accountId =~ /^[0-9abcdefghjkmnpqrstvwxyz]{13}$/",
+        "json.token =~ /^[A-Za-z0-9_-]{43}$/",
+        "json.account.createdAt >= $now-5000 && json.account.createdAt <= $now+5000",
+        "absent(json.username)",
+        "absent(json.account.username)",
+        "absent(json.passwordHash)",
+        "absent(json.recoveryCode)",
+        "absent(json.recoverySeed)",
+        "absent(json.seed)"
+      ],
+      "notes": "v0.4 §3.2：注册只上送 recoveryPubkey + recoveryProof（恢复私钥签 pod-v4-recovery-proof）；响应不返回任何恢复码/种子；accountId 随机 13 字符 Crockford base32（本 case 捕获）；首设备 d1 自动授予 app 角色；成功 200。客户端不再上传设备名，首设备默认名由服务端按 platform 分配（windows → Pod桌面端）。"
+    },
+    {
+      "name": "me-with-fresh-token",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/me",
+        "headers": {
+          "Authorization": "Bearer ${regToken}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "account": {
+            "accountId": "${accountId}",
+            "nickname": "新用户"
+          },
+          "device": {
+            "deviceId": "d1",
+            "name": "Pod桌面端",
+            "platform": "windows"
+          },
+          "token": {
+            "role": "app"
+          },
+          "devicesCount": 1
+        }
+      },
+      "asserts": [
+        "absent(json.account.username)"
+      ]
+    },
+    {
+      "name": "me-without-token-401",
+      "tags": [
+        "P1",
+        "auth",
+        "negative"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/me"
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_token"
+        }
+      }
+    },
+    {
+      "name": "me-bad-token-401",
+      "tags": [
+        "P1",
+        "auth",
+        "negative"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/me",
+        "headers": {
+          "Authorization": "Bearer not-a-real-token"
+        }
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_token"
+        }
+      }
+    },
+    {
+      "name": "register-invalid-password",
+      "tags": [
+        "P1",
+        "auth",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/register",
+        "json": {
+          "password": "short",
+          "device": {
+            "pubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_password"
+        }
+      }
+    },
+    {
+      "name": "register-invalid-pubkey",
+      "tags": [
+        "P1",
+        "auth",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/register",
+        "json": {
+          "password": "correct-horse-9",
+          "device": {
+            "pubkey": "AAAA"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_pubkey"
+        }
+      },
+      "notes": "base64url \"AAAA\" 解码 3 字节 ≠ 32 字节。"
+    },
+    {
+      "name": "register-invalid-nickname",
+      "tags": [
+        "P1",
+        "auth",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/register",
+        "json": {
+          "password": "correct-horse-9",
+          "device": {
+            "pubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw"
+          },
+          "nickname": "长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_nickname"
+        }
+      },
+      "notes": "昵称规则：trim 后 1–32 个字符 → 超长 400 invalid_nickname（v0.4 §3.2）；客户端不再上传设备名。"
+    },
+    {
+      "name": "register-invalid-json",
+      "tags": [
+        "P1",
+        "auth",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/register",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "bodyRaw": "{"
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_json"
+        }
+      },
+      "notes": "invalid_json 只表示 JSON 解析失败（A13）；请求体 >1 MiB 应改 413 payload_too_large。"
+    },
+    {
+      "name": "register-invalid-recovery-pubkey",
+      "tags": [
+        "P1",
+        "auth",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/register",
+        "json": {
+          "password": "correct-horse-9",
+          "recoveryPubkey": "AAAA",
+          "recoveryProof": {
+            "at": "${serverTime}",
+            "signature": ""
+          },
+          "device": {
+            "pubkey": "_FHNjmIYoaONpH7QAjDwWAgW7RO6MwOsXeuRFUiQgCU"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_recovery_pubkey"
+        }
+      },
+      "notes": "v0.4 §9.3：恢复公钥非法 → 400 invalid_recovery_pubkey（先于持有证明校验）。"
+    },
+    {
+      "name": "register-recovery-proof-missing",
+      "tags": [
+        "P1",
+        "auth",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/register",
+        "json": {
+          "password": "correct-horse-9",
+          "recoveryPubkey": "JnjAsAFZfVs1OegbxtQvMuaZxf66HN5XvQuVeDw0Fq4",
+          "device": {
+            "pubkey": "_FHNjmIYoaONpH7QAjDwWAgW7RO6MwOsXeuRFUiQgCU"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_proof"
+        }
+      },
+      "notes": "只上送恢复公钥、缺持有证明 → 400 invalid_proof（防止客户端写错公钥）。"
+    },
+    {
+      "name": "register-recovery-proof-wrong-key",
+      "tags": [
+        "P1",
+        "auth",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/register",
+        "json": {
+          "password": "correct-horse-9",
+          "recoveryPubkey": "JnjAsAFZfVs1OegbxtQvMuaZxf66HN5XvQuVeDw0Fq4",
+          "recoveryProof": {
+            "at": "${serverTime}"
+          },
+          "device": {
+            "pubkey": "_FHNjmIYoaONpH7QAjDwWAgW7RO6MwOsXeuRFUiQgCU"
+          }
+        }
+      },
+      "signWith": {
+        "seedHex": "4ea17fedef1085e4201ca2c9dd363802fc10f88e6ed73b628f6ec40152959d7b",
+        "canonical": "pod-v4-recovery-proof\nJnjAsAFZfVs1OegbxtQvMuaZxf66HN5XvQuVeDw0Fq4\n${serverTime}",
+        "inject": "request.json.recoveryProof.signature"
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_proof"
+        }
+      },
+      "notes": "持有证明必须由 recoveryPubkey 对应私钥签；用另一把恢复私钥签名 → 400 invalid_proof。"
+    },
+    {
+      "name": "register-recovery-proof-stale-at",
+      "tags": [
+        "P1",
+        "auth",
+        "negative",
+        "requiresTestHook"
+      ],
+      "mocks": {
+        "clockMs": 1766580000000
+      },
+      "request": {
+        "method": "POST",
+        "path": "/auth/register",
+        "json": {
+          "password": "correct-horse-9",
+          "recoveryPubkey": "JnjAsAFZfVs1OegbxtQvMuaZxf66HN5XvQuVeDw0Fq4",
+          "recoveryProof": {
+            "at": 1766579879999,
+            "signature": "7Ue8oj_xUqhsauC9m-BjPoRj5uz-vLrQ9t4vC02tLM7peKnA3vMTUOhTPm1oS9BiB6v2_iKFHOM2mfZizP8-AA"
+          },
+          "device": {
+            "pubkey": "_FHNjmIYoaONpH7QAjDwWAgW7RO6MwOsXeuRFUiQgCU"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_proof"
+        }
+      },
+      "notes": "持有证明 at 只允许服务端时间 ±120s（v0.4 §11）；固定时钟下用 at=T-120001 → 400 invalid_proof。requiresTestHook：harness 固定服务端时钟。"
+    },
+    {
+      "name": "register-legacy-recovery-code-only",
+      "tags": [
+        "P1",
+        "auth",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/register",
+        "json": {
+          "password": "correct-horse-9",
+          "recoveryCode": "0000-0000-0000-0000-0000",
+          "device": {
+            "pubkey": "_FHNjmIYoaONpH7QAjDwWAgW7RO6MwOsXeuRFUiQgCU"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_recovery_pubkey"
+        }
+      },
+      "notes": "v0.4 §14 rc6 断裂面：旧客户端仍发明文 recoveryCode、缺 recoveryPubkey → 400 invalid_recovery_pubkey；不得静默兼容。"
+    },
+    {
+      "name": "register-default-nickname",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/register",
+        "json": {
+          "password": "correct-horse-9",
+          "recoveryPubkey": "p08JSH_innsEMCfrY2_3bf8fg3qbq6QAnRKDC7323VE",
+          "recoveryProof": {
+            "at": "${serverTime}"
+          },
+          "device": {
+            "pubkey": "KIj8rzJ_4L1hwT8IyPX11GCl50JQ5O59Fmzo2H0qgjs"
+          }
+        }
+      },
+      "signWith": {
+        "seedHex": "32dc423bf592d9e8852b4c6fba0dcf0ebd339150f7ec8bc859f38586eeef6944",
+        "canonical": "pod-v4-recovery-proof\np08JSH_innsEMCfrY2_3bf8fg3qbq6QAnRKDC7323VE\n${serverTime}",
+        "inject": "request.json.recoveryProof.signature"
+      },
+      "capture": {
+        "defaultNicknameAccountId": "json.accountId"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "account": {
+            "nickname": "Pod 用户"
+          }
+        }
+      },
+      "asserts": [
+        "json.accountId =~ /^[0-9abcdefghjkmnpqrstvwxyz]{13}$/",
+        "json.deviceId =~ /^d[0-9]+$/",
+        "absent(json.username)",
+        "absent(json.account.username)",
+        "absent(json.recoveryCode)"
+      ],
+      "notes": "昵称可选，缺省 `Pod 用户`；accountId 由服务端随机生成；恢复公钥必填。"
+    },
+    {
+      "name": "register-legacy-username-ignored",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/register",
+        "json": {
+          "username": "legacy_should_be_ignored",
+          "password": "correct-horse-9",
+          "nickname": "旧字段测试",
+          "recoveryPubkey": "qPjFugGd0XbPRK50KS53azrwlxUCT8Ve9iVdD20Amgk",
+          "recoveryProof": {
+            "at": "${serverTime}"
+          },
+          "device": {
+            "pubkey": "loDm8HQj2OW5TMz3d_MpqJoSngERZt0huwkpPEJBNz8"
+          }
+        }
+      },
+      "signWith": {
+        "seedHex": "2a7a134f5de2f14dff86d1ec5ce84b09db65addf01e691ccfec3e025aec5aeb8",
+        "canonical": "pod-v4-recovery-proof\nqPjFugGd0XbPRK50KS53azrwlxUCT8Ve9iVdD20Amgk\n${serverTime}",
+        "inject": "request.json.recoveryProof.signature"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "account": {
+            "nickname": "旧字段测试"
+          }
+        }
+      },
+      "asserts": [
+        "json.accountId =~ /^[0-9abcdefghjkmnpqrstvwxyz]{13}$/",
+        "absent(json.username)",
+        "absent(json.account.username)"
+      ],
+      "notes": "旧客户端多传的 username 字段被忽略：响应无 username、昵称照常；服务端不再有 invalid_username/username_taken。"
+    },
+    {
+      "name": "challenge-dynamic",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/challenge",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "d1"
+        }
+      },
+      "capture": {
+        "challengeNonce": "json.nonce",
+        "challengeAt": "json.at"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "at": "$now",
+          "expiresAt": "$now+120000"
+        }
+      },
+      "asserts": [
+        "json.nonce =~ /^[A-Za-z0-9_-]{43}$/"
+      ],
+      "notes": "nonce 32 字节 CSPRNG → base64url 43 字符；expiresAt = at + 120000；后续 login 的 canonical 用本 case 捕获值，签名由 harness 现算（v0.4 §5）。"
+    },
+    {
+      "name": "login-signed-runtime",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/login",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "d1",
+          "nonce": "${challengeNonce}",
+          "at": "${challengeAt}"
+        }
+      },
+      "signWith": {
+        "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "canonical": "pod-v4-login\n${accountId}\nd1\napp\n${challengeNonce}\n${challengeAt}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "role": "app",
+          "deviceId": "d1",
+          "account": {
+            "accountId": "${accountId}"
+          }
+        }
+      },
+      "asserts": [
+        "json.token =~ /^[A-Za-z0-9_-]{43}$/"
+      ],
+      "capture": {
+        "loginToken": "json.token"
+      },
+      "notes": "v0.4 §5：canonical 含 role（缺省 app）；同 (deviceId, role) 再登录 = 隐式轮换，旧 regToken 立即失效。"
+    },
+    {
+      "name": "sse-old-token-closed-token-replaced",
+      "tags": [
+        "P1",
+        "auth",
+        "sse"
+      ],
+      "sseListen": {
+        "token": "${regToken}",
+        "openBefore": "login-signed-runtime",
+        "timeoutMs": 5000
+      },
+      "expect": {
+        "sse": [
+          {
+            "kind": "closed",
+            "reason": "token_replaced"
+          }
+        ]
+      },
+      "notes": "旧 token 的 SSE 在轮换后 5s 内收 closed{token_replaced}；先落库失效再断连接。"
+    },
+    {
+      "name": "old-token-after-relogin-401",
+      "tags": [
+        "P1",
+        "auth",
+        "negative"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/me",
+        "headers": {
+          "Authorization": "Bearer ${regToken}"
+        }
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_token"
+        }
+      }
+    },
+    {
+      "name": "device-list-single-device",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/devices",
+        "headers": {
+          "Authorization": "Bearer ${loginToken}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "devices": [
+            {
+              "deviceId": "d1",
+              "name": "Pod桌面端",
+              "platform": "windows",
+              "current": true,
+              "roles": [
+                "app"
+              ],
+              "fingerprint": "21fe31dfa154a261"
+            }
+          ],
+          "limit": 10
+        }
+      },
+      "asserts": [
+        "json.devices.length == 1",
+        "json.devices[0].fingerprint =~ /^[0-9a-f]{16}$/",
+        "absent(json.devices[0].pubkey)",
+        "absent(json.devices[0].revokedAt)"
+      ],
+      "notes": "v0.4 §7：设备列表返回 roles + fingerprint（不返回 pubkey）；设备=身份、角色=授权。"
+    },
+    {
+      "name": "password-login-wrong-password-challenge",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/challenge",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "d1"
+        }
+      },
+      "capture": {
+        "pw2Nonce": "json.nonce",
+        "pw2At": "json.at"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "at": "$now",
+          "expiresAt": "$now+120000"
+        }
+      },
+      "asserts": [
+        "json.nonce =~ /^[A-Za-z0-9_-]{43}$/"
+      ]
+    },
+    {
+      "name": "password-login-wrong-password-401",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/login/password",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "d1",
+          "nonce": "${pw2Nonce}",
+          "at": "${pw2At}",
+          "password": "wrong-password-1"
+        }
+      },
+      "signWith": {
+        "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "canonical": "pod-v4-password-login\n${accountId}\nd1\napp\n${pw2Nonce}\n${pw2At}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_credentials"
+        }
+      },
+      "notes": "密码错统一 401 invalid_credentials，且 nonce 被消费（v0.4 §5）。"
+    },
+    {
+      "name": "password-login-nonce-consumed-401",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/login/password",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "d1",
+          "nonce": "${pw2Nonce}",
+          "at": "${pw2At}",
+          "password": "correct-horse-9"
+        }
+      },
+      "signWith": {
+        "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "canonical": "pod-v4-password-login\n${accountId}\nd1\napp\n${pw2Nonce}\n${pw2At}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "challenge_expired"
+        }
+      },
+      "notes": "失败也消费 nonce（一次性）；本次即使密码正确也必须 401 challenge_expired。"
+    },
+    {
+      "name": "password-login-wrong-signature-challenge",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/challenge",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "d1"
+        }
+      },
+      "capture": {
+        "pw3Nonce": "json.nonce",
+        "pw3At": "json.at"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "at": "$now",
+          "expiresAt": "$now+120000"
+        }
+      },
+      "asserts": [
+        "json.nonce =~ /^[A-Za-z0-9_-]{43}$/"
+      ]
+    },
+    {
+      "name": "password-login-wrong-signature-401",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/login/password",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "d1",
+          "nonce": "${pw3Nonce}",
+          "at": "${pw3At}",
+          "password": "correct-horse-9"
+        }
+      },
+      "signWith": {
+        "seedHex": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+        "canonical": "pod-v4-password-login\n${accountId}\nd1\napp\n${pw3Nonce}\n${pw3At}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_credentials"
+        }
+      },
+      "notes": "用别的设备私钥签密码登录 canonical → 结构合法但验签失败 → 401 invalid_credentials（不是 400 invalid_signature）。"
+    },
+    {
+      "name": "device-mismatch-header-401",
+      "tags": [
+        "P1",
+        "auth",
+        "negative"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/me",
+        "headers": {
+          "Authorization": "Bearer ${loginToken}",
+          "X-Device-Id": "d2"
+        }
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "device_mismatch"
+        }
+      },
+      "notes": "X-Device-Id 可选，带了必须等于 token 设备；token 是设备归属唯一权威。"
+    },
+    {
+      "name": "challenge-for-wrong-key-test",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/challenge",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "d1"
+        }
+      },
+      "capture": {
+        "wrongKeyNonce": "json.nonce",
+        "wrongKeyAt": "json.at"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "at": "$now",
+          "expiresAt": "$now+120000"
+        }
+      },
+      "asserts": [
+        "json.nonce =~ /^[A-Za-z0-9_-]{43}$/"
+      ]
+    },
+    {
+      "name": "login-signature-with-wrong-seed-401",
+      "tags": [
+        "P1",
+        "auth",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/login",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "d1",
+          "nonce": "${wrongKeyNonce}",
+          "at": "${wrongKeyAt}"
+        }
+      },
+      "signWith": {
+        "seedHex": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+        "canonical": "pod-v4-login\n${accountId}\nd1\napp\n${wrongKeyNonce}\n${wrongKeyAt}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_credentials"
+        }
+      },
+      "notes": "用 RFC Test 2 私钥签 d1 的 canonical → 结构合法但验签失败 → 401 invalid_credentials。"
+    },
+    {
+      "name": "login-nonce-consumed-after-failure",
+      "tags": [
+        "P1",
+        "auth",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/login",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "d1",
+          "nonce": "${wrongKeyNonce}",
+          "at": "${wrongKeyAt}"
+        }
+      },
+      "signWith": {
+        "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "canonical": "pod-v4-login\n${accountId}\nd1\napp\n${wrongKeyNonce}\n${wrongKeyAt}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "challenge_expired"
+        }
+      },
+      "notes": "失败也消费 nonce（一次性）；本次即使签名正确也必须 401 challenge_expired。"
+    },
+    {
+      "name": "token-rotate",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/token/rotate",
+        "headers": {
+          "Authorization": "Bearer ${loginToken}"
+        }
+      },
+      "capture": {
+        "rotatedToken": "json.token"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "role": "app",
+          "deviceId": "d1",
+          "serverTime": "$now"
+        }
+      },
+      "asserts": [
+        "json.token =~ /^[A-Za-z0-9_-]{43}$/",
+        "json.token != \"${loginToken}\""
+      ]
+    },
+    {
+      "name": "old-token-after-rotate-401",
+      "tags": [
+        "P1",
+        "auth",
+        "negative"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/me",
+        "headers": {
+          "Authorization": "Bearer ${loginToken}"
+        }
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_token"
+        }
+      }
+    },
+    {
+      "name": "rotated-token-works",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/me",
+        "headers": {
+          "Authorization": "Bearer ${rotatedToken}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "account": {
+            "accountId": "${accountId}"
+          },
+          "token": {
+            "role": "app"
+          }
+        }
+      }
+    },
+    {
+      "name": "device-request-create-app",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/device-requests",
+        "json": {
+          "accountId": "${accountId}",
+          "roles": [
+            "app"
+          ],
+          "device": {
+            "pubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+            "platform": "android"
+          },
+          "proof": {
+            "at": "${serverTime}"
+          },
+          "password": "correct-horse-9"
+        }
+      },
+      "signWith": {
+        "seedHex": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+        "canonical": "pod-v4-device-request\n${accountId}\napp\nPUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw\n${serverTime}",
+        "inject": "request.json.proof.signature"
+      },
+      "capture": {
+        "drRequestId": "json.requestId",
+        "drToken": "json.requestToken",
+        "drDeviceId": "json.deviceId",
+        "drFingerprint": "json.fingerprint"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "roles": [
+            "app"
+          ],
+          "fingerprint": "39f713d0a644253f",
+          "expiresAt": "$now+600000",
+          "serverTime": "$now"
+        },
+        "jsonAbsent": [
+          "code"
+        ]
+      },
+      "asserts": [
+        "json.requestId =~ /^dr[0-9]+$/",
+        "json.requestToken =~ /^[A-Za-z0-9_-]{22}$/",
+        "json.deviceId =~ /^d[0-9]+$/",
+        "json.fingerprint =~ /^[0-9a-f]{16}$/"
+      ],
+      "notes": "v0.4 §6.1：新设备角色 app 必须同时提供密码；proof 由新设备私钥签 pod-v4-device-request（roles 字典序 app）；服务端预分配 deviceId 并返回 requestToken/指纹。"
+    },
+    {
+      "name": "device-request-sse-created",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request",
+        "sse"
+      ],
+      "sseListen": {
+        "token": "${rotatedToken}",
+        "openBefore": "device-request-create-app",
+        "timeoutMs": 5000
+      },
+      "expect": {
+        "sse": [
+          {
+            "kind": "device_request",
+            "event": "created",
+            "state": "pending",
+            "requestId": "${drRequestId}",
+            "deviceId": "${drDeviceId}",
+            "newDevicePubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+            "fingerprint": "${drFingerprint}",
+            "roles": [
+              "app"
+            ]
+          }
+        ]
+      },
+      "notes": "v0.4 §6.1/§9.4：向该账号全部 trusted app 设备推 SSE device_request{event:created}；不推新设备/桥接（无 token）、不补发。"
+    },
+    {
+      "name": "device-request-poll-pending",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/device-requests/${drRequestId}",
+        "headers": {
+          "X-Device-Request-Token": "${drToken}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "state": "pending",
+          "requestId": "${drRequestId}",
+          "deviceId": "${drDeviceId}",
+          "newDevicePubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+          "fingerprint": "${drFingerprint}",
+          "roles": [
+            "app"
+          ],
+          "expiresAt": "$now+600000",
+          "createdAt": "$now",
+          "deviceName": "Pod移动端",
+          "platform": "android"
+        },
+        "jsonAbsent": [
+          "requestToken",
+          "requestTokenHash",
+          "code"
+        ]
+      },
+      "notes": "v0.4 §6.3：新设备凭 requestToken（X-Device-Request-Token 头）轮询；响应不得回显 requestToken。"
+    },
+    {
+      "name": "device-request-poll-no-token-404",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request",
+        "negative"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/device-requests/${drRequestId}"
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "device_request_not_found"
+        }
+      },
+      "notes": "缺 requestToken 一律 404 device_request_not_found（不区分不存在/无权，防枚举）。"
+    },
+    {
+      "name": "device-request-poll-wrong-token-404",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request",
+        "negative"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/device-requests/${drRequestId}",
+        "headers": {
+          "X-Device-Request-Token": "AAAAAAAAAAAAAAAAAAAAAA"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "device_request_not_found"
+        }
+      }
+    },
+    {
+      "name": "device-request-pending-list",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/device-requests",
+        "headers": {
+          "Authorization": "Bearer ${rotatedToken}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "requests": [
+            {
+              "requestId": "${drRequestId}",
+              "state": "pending",
+              "deviceId": "${drDeviceId}",
+              "newDevicePubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+              "deviceName": "Pod移动端",
+              "platform": "android",
+              "fingerprint": "${drFingerprint}",
+              "roles": [
+                "app"
+              ],
+              "createdAt": "$now",
+              "expiresAt": "$now+600000"
+            }
+          ]
+        },
+        "jsonAbsent": [
+          "requests[0].code"
+        ]
+      },
+      "asserts": [
+        "json.requests.length == 1",
+        "absent(json.requests[0].requestToken)"
+      ],
+      "notes": "v0.4 §6.2：老设备用 app token 查看 pending 列表；不返回 requestToken，newDevicePubkey 供重建 approve canonical。"
+    },
+    {
+      "name": "device-request-approve",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/device-requests/${drRequestId}/approve",
+        "headers": {
+          "Authorization": "Bearer ${rotatedToken}"
+        },
+        "json": {
+          "at": "${serverTime}"
+        }
+      },
+      "signWith": {
+        "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "canonical": "pod-v4-approve-device\n${accountId}\n${drRequestId}\nPUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw\n${drFingerprint}\napp\n${serverTime}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "requestId": "${drRequestId}",
+          "state": "approved",
+          "deviceId": "${drDeviceId}"
+        }
+      },
+      "capture": {
+        "approvedDeviceId": "json.deviceId"
+      },
+      "notes": "v0.4 §6.4：老设备私钥签 pod-v4-approve-device（绑定 requestId/newDevicePubkey/fingerprint/roles）；服务端从存储 request 重建 canonical；批准事务内复查设备上限并写入 device_roles。"
+    },
+    {
+      "name": "device-request-sse-resolved",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request",
+        "sse"
+      ],
+      "sseListen": {
+        "token": "${rotatedToken}",
+        "openBefore": "device-request-approve",
+        "timeoutMs": 5000
+      },
+      "expect": {
+        "sse": [
+          {
+            "kind": "device_request",
+            "event": "resolved",
+            "state": "approved",
+            "requestId": "${drRequestId}",
+            "deviceId": "${drDeviceId}",
+            "roles": [
+              "app"
+            ]
+          }
+        ]
+      },
+      "notes": "v0.4 §9.4：批准后向该账号 app 连接推 device_request{event:resolved,state:approved}，并 bump rev。"
+    },
+    {
+      "name": "device-request-poll-approved",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/device-requests/${drRequestId}",
+        "headers": {
+          "X-Device-Request-Token": "${drToken}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "state": "approved",
+          "requestId": "${drRequestId}",
+          "deviceId": "${drDeviceId}",
+          "newDevicePubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+          "fingerprint": "${drFingerprint}",
+          "roles": [
+            "app"
+          ],
+          "expiresAt": "$now+600000",
+          "createdAt": "$now",
+          "deviceName": "Pod移动端",
+          "platform": "android"
+        },
+        "jsonAbsent": [
+          "requestToken",
+          "requestTokenHash",
+          "code"
+        ]
+      },
+      "notes": "批准后新设备轮询拿到 deviceId，随后可走 challenge/login（v0.4 §6.3）。"
+    },
+    {
+      "name": "device-request-approve-idempotent",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request",
+        "idempotent"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/device-requests/${drRequestId}/approve",
+        "headers": {
+          "Authorization": "Bearer ${rotatedToken}"
+        },
+        "json": {
+          "at": "${serverTime}"
+        }
+      },
+      "signWith": {
+        "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "canonical": "pod-v4-approve-device\n${accountId}\n${drRequestId}\nPUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw\n${drFingerprint}\napp\n${serverTime}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "requestId": "${drRequestId}",
+          "state": "approved",
+          "deviceId": "${drDeviceId}"
+        }
+      },
+      "capture": {
+        "approvedDeviceId": "json.deviceId"
+      },
+      "notes": "v0.4 §6.4：已 approved 再批准 → 200 {state:approved} 幂等，不再插入设备。"
+    },
+    {
+      "name": "new-device-challenge",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/challenge",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "${drDeviceId}"
+        }
+      },
+      "capture": {
+        "devNonce": "json.nonce",
+        "devAt": "json.at"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "at": "$now",
+          "expiresAt": "$now+120000"
+        }
+      },
+      "asserts": [
+        "json.nonce =~ /^[A-Za-z0-9_-]{43}$/"
+      ]
+    },
+    {
+      "name": "new-device-login",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/login",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "${drDeviceId}",
+          "nonce": "${devNonce}",
+          "at": "${devAt}"
+        }
+      },
+      "signWith": {
+        "seedHex": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+        "canonical": "pod-v4-login\n${accountId}\n${drDeviceId}\napp\n${devNonce}\n${devAt}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "role": "app",
+          "deviceId": "${drDeviceId}",
+          "account": {
+            "accountId": "${accountId}"
+          }
+        }
+      },
+      "asserts": [
+        "json.token =~ /^[A-Za-z0-9_-]{43}$/"
+      ],
+      "capture": {
+        "newDeviceToken": "json.token"
+      },
+      "notes": "批准后新设备用设备密钥挑战登录；token 只能由新设备私钥签名换取（v0.4 §6.4）。"
+    },
+    {
+      "name": "device-list-two-devices",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/devices",
+        "headers": {
+          "Authorization": "Bearer ${newDeviceToken}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "devices": [
+            {
+              "deviceId": "d1",
+              "current": false,
+              "roles": [
+                "app"
+              ],
+              "fingerprint": "21fe31dfa154a261",
+              "name": "Pod桌面端"
+            },
+            {
+              "deviceId": "${drDeviceId}",
+              "current": true,
+              "roles": [
+                "app"
+              ],
+              "fingerprint": "${drFingerprint}",
+              "name": "Pod移动端"
+            }
+          ],
+          "limit": 10
+        }
+      },
+      "asserts": [
+        "json.devices.length == 2",
+        "absent(json.devices[0].pubkey)",
+        "absent(json.devices[1].pubkey)"
+      ],
+      "notes": "v0.4 §7：设备列表含 roles/fingerprint、current 标记；不返回 pubkey。"
+    },
+    {
+      "name": "password-login-challenge",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/challenge",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "${drDeviceId}"
+        }
+      },
+      "capture": {
+        "pwNonce": "json.nonce",
+        "pwAt": "json.at"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "at": "$now",
+          "expiresAt": "$now+120000"
+        }
+      },
+      "asserts": [
+        "json.nonce =~ /^[A-Za-z0-9_-]{43}$/"
+      ]
+    },
+    {
+      "name": "password-login-success",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/login/password",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "${drDeviceId}",
+          "nonce": "${pwNonce}",
+          "at": "${pwAt}",
+          "password": "correct-horse-9"
+        }
+      },
+      "signWith": {
+        "seedHex": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+        "canonical": "pod-v4-password-login\n${accountId}\n${drDeviceId}\napp\n${pwNonce}\n${pwAt}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "role": "app",
+          "deviceId": "${drDeviceId}",
+          "account": {
+            "accountId": "${accountId}"
+          },
+          "serverTime": "$now"
+        }
+      },
+      "asserts": [
+        "json.token =~ /^[A-Za-z0-9_-]{43}$/"
+      ],
+      "capture": {
+        "pwToken": "json.token"
+      },
+      "notes": "v0.4 §5：已信任 app 设备密码 + 设备签名登录；canonical 域分离（pod-v4-password-login），role 固定 app；成功会替换同设备 app token。"
+    },
+    {
+      "name": "password-login-token-works",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/me",
+        "headers": {
+          "Authorization": "Bearer ${pwToken}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "account": {
+            "accountId": "${accountId}"
+          },
+          "device": {
+            "deviceId": "${drDeviceId}",
+            "name": "Pod移动端",
+            "platform": "android"
+          },
+          "token": {
+            "role": "app"
+          }
+        }
+      }
+    },
+    {
+      "name": "password-login-replaces-device-token-401",
+      "tags": [
+        "P1",
+        "auth",
+        "negative"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/me",
+        "headers": {
+          "Authorization": "Bearer ${newDeviceToken}"
+        }
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_token"
+        }
+      }
+    },
+    {
+      "name": "device-request-create-harness",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/device-requests",
+        "json": {
+          "accountId": "${accountId}",
+          "roles": [
+            "harness"
+          ],
+          "device": {
+            "pubkey": "_FHNjmIYoaONpH7QAjDwWAgW7RO6MwOsXeuRFUiQgCU",
+            "name": "家里的桥接",
+            "platform": "windows"
+          },
+          "proof": {
+            "at": "${serverTime}"
+          }
+        }
+      },
+      "signWith": {
+        "seedHex": "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+        "canonical": "pod-v4-device-request\n${accountId}\nharness\n_FHNjmIYoaONpH7QAjDwWAgW7RO6MwOsXeuRFUiQgCU\n${serverTime}",
+        "inject": "request.json.proof.signature"
+      },
+      "capture": {
+        "dr2RequestId": "json.requestId",
+        "dr2Token": "json.requestToken",
+        "dr2DeviceId": "json.deviceId",
+        "dr2Fingerprint": "json.fingerprint"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "roles": [
+            "harness"
+          ],
+          "fingerprint": "dac073e0123bdea5",
+          "expiresAt": "$now+600000",
+          "serverTime": "$now"
+        },
+        "jsonAbsent": [
+          "code"
+        ]
+      },
+      "asserts": [
+        "json.requestId =~ /^dr[0-9]+$/",
+        "json.requestToken =~ /^[A-Za-z0-9_-]{22}$/",
+        "json.deviceId =~ /^d[0-9]+$/",
+        "json.fingerprint =~ /^[0-9a-f]{16}$/"
+      ],
+      "notes": "v0.4 §6.1：纯 harness 角色不需要密码（用户批准即授权）；桥接可自报设备名（非空沿用 1–32 校验；缺省/空白按 platform 分配默认名）。"
+    },
+    {
+      "name": "device-request-harness-pending-list",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/device-requests",
+        "headers": {
+          "Authorization": "Bearer ${rotatedToken}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "requests": [
+            {
+              "requestId": "${dr2RequestId}",
+              "state": "pending",
+              "newDevicePubkey": "_FHNjmIYoaONpH7QAjDwWAgW7RO6MwOsXeuRFUiQgCU",
+              "deviceName": "家里的桥接",
+              "platform": "windows",
+              "fingerprint": "${dr2Fingerprint}",
+              "roles": [
+                "harness"
+              ]
+            }
+          ]
+        }
+      },
+      "asserts": [
+        "json.requests.length == 1"
+      ]
+    },
+    {
+      "name": "device-request-approve-harness",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/device-requests/${dr2RequestId}/approve",
+        "headers": {
+          "Authorization": "Bearer ${rotatedToken}"
+        },
+        "json": {
+          "at": "${serverTime}"
+        }
+      },
+      "signWith": {
+        "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "canonical": "pod-v4-approve-device\n${accountId}\n${dr2RequestId}\n_FHNjmIYoaONpH7QAjDwWAgW7RO6MwOsXeuRFUiQgCU\n${dr2Fingerprint}\nharness\n${serverTime}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "requestId": "${dr2RequestId}",
+          "state": "approved",
+          "deviceId": "${dr2DeviceId}"
+        }
+      },
+      "capture": {
+        "approvedDeviceId": "json.deviceId"
+      },
+      "notes": "批准 harness pending：device_roles 只授 harness；桥接随后用 role=harness 走 challenge/login。"
+    },
+    {
+      "name": "harness-device-challenge",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/challenge",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "${dr2DeviceId}"
+        }
+      },
+      "capture": {
+        "hNonce": "json.nonce",
+        "hAt": "json.at"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "at": "$now",
+          "expiresAt": "$now+120000"
+        }
+      },
+      "asserts": [
+        "json.nonce =~ /^[A-Za-z0-9_-]{43}$/"
+      ]
+    },
+    {
+      "name": "harness-device-login",
+      "tags": [
+        "P1",
+        "auth",
+        "harness"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/login",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "${dr2DeviceId}",
+          "nonce": "${hNonce}",
+          "at": "${hAt}",
+          "role": "harness"
+        }
+      },
+      "signWith": {
+        "seedHex": "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+        "canonical": "pod-v4-login\n${accountId}\n${dr2DeviceId}\nharness\n${hNonce}\n${hAt}",
+        "inject": "request.json.signature"
+      },
+      "capture": {
+        "harnessToken": "json.token"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "role": "harness",
+          "deviceId": "${dr2DeviceId}"
+        }
+      },
+      "asserts": [
+        "json.token =~ /^[A-Za-z0-9_-]{43}$/"
+      ],
+      "notes": "v0.4 §10.1：桥接获得 deviceId 后用 role=harness 走 challenge/login；同设备可同时持 app + harness token。"
+    },
+    {
+      "name": "harness-device-register",
+      "tags": [
+        "P1",
+        "auth",
+        "harness"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/harnesses",
+        "headers": {
+          "Authorization": "Bearer ${harnessToken}"
+        },
+        "json": {
+          "type": "dsh",
+          "name": "家里的桥接",
+          "version": "0.4.0",
+          "capabilities": {
+            "markdown": true,
+            "images": true,
+            "voice": false,
+            "files": true,
+            "maxConcurrentTurns": 2,
+            "maxTextChars": 4000
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "created": true,
+          "harness": {
+            "ownerAccountId": "${accountId}",
+            "type": "dsh",
+            "name": "家里的桥接"
+          }
+        }
+      },
+      "asserts": [
+        "json.harness.harnessId =~ /^h[0-9]+$/"
+      ],
+      "notes": "桥接入网后注册 harness 记录（v0.4 §10.1 第 3 步）：/stream 的 harness principal 要求 token 设备存在 harness 记录，故 SSE 用例前必须注册。"
+    },
+    {
+      "name": "device-list-three-devices-roles",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/devices",
+        "headers": {
+          "Authorization": "Bearer ${rotatedToken}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "devices": [
+            {
+              "deviceId": "d1",
+              "roles": [
+                "app"
+              ],
+              "name": "Pod桌面端"
+            },
+            {
+              "deviceId": "${drDeviceId}",
+              "roles": [
+                "app"
+              ],
+              "name": "Pod移动端"
+            },
+            {
+              "deviceId": "${dr2DeviceId}",
+              "roles": [
+                "harness"
+              ],
+              "name": "家里的桥接"
+            }
+          ]
+        }
+      },
+      "asserts": [
+        "json.devices.length == 3"
+      ],
+      "notes": "v0.4 §9.2：设备=身份、角色=授权；同一账号设备角色可为 app / harness。"
+    },
+    {
+      "name": "harness-device-password-challenge",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/challenge",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "${dr2DeviceId}"
+        }
+      },
+      "capture": {
+        "hpNonce": "json.nonce",
+        "hpAt": "json.at"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "at": "$now",
+          "expiresAt": "$now+120000"
+        }
+      },
+      "asserts": [
+        "json.nonce =~ /^[A-Za-z0-9_-]{43}$/"
+      ]
+    },
+    {
+      "name": "password-login-harness-device-403",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/login/password",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "${dr2DeviceId}",
+          "nonce": "${hpNonce}",
+          "at": "${hpAt}",
+          "password": "correct-horse-9"
+        }
+      },
+      "signWith": {
+        "seedHex": "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+        "canonical": "pod-v4-password-login\n${accountId}\n${dr2DeviceId}\napp\n${hpNonce}\n${hpAt}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "forbidden_role"
+        }
+      },
+      "notes": "v0.4 §5：密码登录仅 role=app 可用；harness-only 设备 → 403 forbidden_role。"
+    },
+    {
+      "name": "login-harness-role-app-device-challenge",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/challenge",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "d1"
+        }
+      },
+      "capture": {
+        "hrNonce": "json.nonce",
+        "hrAt": "json.at"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "at": "$now",
+          "expiresAt": "$now+120000"
+        }
+      },
+      "asserts": [
+        "json.nonce =~ /^[A-Za-z0-9_-]{43}$/"
+      ]
+    },
+    {
+      "name": "login-harness-role-app-device-403",
+      "tags": [
+        "P1",
+        "auth",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/login",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "d1",
+          "nonce": "${hrNonce}",
+          "at": "${hrAt}",
+          "role": "harness"
+        }
+      },
+      "signWith": {
+        "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "canonical": "pod-v4-login\n${accountId}\nd1\nharness\n${hrNonce}\n${hrAt}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "forbidden_role"
+        }
+      },
+      "notes": "v0.4 H1：登录 role 必须来自 device_roles；app-only 设备声明 harness → 403 forbidden_role。"
+    },
+    {
+      "name": "device-request-reject-create",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/device-requests",
+        "json": {
+          "accountId": "${accountId}",
+          "roles": [
+            "app"
+          ],
+          "device": {
+            "pubkey": "loDm8HQj2OW5TMz3d_MpqJoSngERZt0huwkpPEJBNz8",
+            "platform": "android"
+          },
+          "proof": {
+            "at": "${serverTime}"
+          },
+          "password": "correct-horse-9"
+        }
+      },
+      "signWith": {
+        "seedHex": "ca4248af91d9e60a798a790de97708eee24ca8e5195187120f05a0816201ccee",
+        "canonical": "pod-v4-device-request\n${accountId}\napp\nloDm8HQj2OW5TMz3d_MpqJoSngERZt0huwkpPEJBNz8\n${serverTime}",
+        "inject": "request.json.proof.signature"
+      },
+      "capture": {
+        "rejRequestId": "json.requestId",
+        "rejToken": "json.requestToken",
+        "rejDeviceId": "json.deviceId",
+        "rejFingerprint": "json.fingerprint"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "roles": [
+            "app"
+          ],
+          "fingerprint": "1573aece9b752c86",
+          "expiresAt": "$now+600000",
+          "serverTime": "$now"
+        },
+        "jsonAbsent": [
+          "code"
+        ]
+      },
+      "asserts": [
+        "json.requestId =~ /^dr[0-9]+$/",
+        "json.requestToken =~ /^[A-Za-z0-9_-]{22}$/",
+        "json.deviceId =~ /^d[0-9]+$/",
+        "json.fingerprint =~ /^[0-9a-f]{16}$/"
+      ],
+      "notes": "拒绝路径：pending 由 app 角色设备（需密码）发起。"
+    },
+    {
+      "name": "device-request-sse-not-to-harness",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request",
+        "sse",
+        "negative"
+      ],
+      "sseListen": {
+        "token": "${harnessToken}",
+        "openBefore": "device-request-reject-create",
+        "timeoutMs": 1500
+      },
+      "expect": {
+        "sse": [],
+        "forbiddenKinds": [
+          "device_request"
+        ]
+      },
+      "notes": "v0.4 §6.1/§9.4：device_request 帧只推该账号 app 连接，不推 harness（桥接无权限看到批准弹窗数据）。"
+    },
+    {
+      "name": "device-request-reject",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/device-requests/${rejRequestId}/reject",
+        "headers": {
+          "Authorization": "Bearer ${rotatedToken}"
+        },
+        "json": {
+          "reason": "user_denied"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true
+      },
+      "notes": "v0.4 §6.4：仅 pending 可拒绝；拒绝 200。"
+    },
+    {
+      "name": "device-request-poll-rejected",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/device-requests/${rejRequestId}",
+        "headers": {
+          "X-Device-Request-Token": "${rejToken}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "requestId": "${rejRequestId}",
+          "state": "rejected",
+          "deviceId": "${rejDeviceId}",
+          "roles": [
+            "app"
+          ]
+        }
+      },
+      "notes": "轮询被拒绝的 pending：当前实现返回 200 {state:rejected}；v0.4 §6.3 写「对外 404 + details.reason 由 §9 矩阵定义」，两者冲突——按实现记录（fixtures README 已登记冲突，待规范回填统一）。"
+    },
+    {
+      "name": "device-request-approve-rejected-409",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/device-requests/${rejRequestId}/approve",
+        "headers": {
+          "Authorization": "Bearer ${rotatedToken}"
+        },
+        "json": {
+          "at": "${serverTime}",
+          "signature": "9cmnY-wA95WVDdo161vNtDI6nU1gIbCTdSW0XQpvT42ycBOjmeHD3QczjfSSa0hPtPqN_Dx7Us3ZnTqiI8MVDg"
+        }
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "device_request_already_resolved"
+        }
+      },
+      "notes": "v0.4 §6.4/§9.3：已 rejected 再批准 → 409 device_request_already_resolved（终态不变）。"
+    },
+    {
+      "name": "device-request-reject-idempotent",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request",
+        "idempotent"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/device-requests/${rejRequestId}/reject",
+        "headers": {
+          "Authorization": "Bearer ${rotatedToken}"
+        },
+        "json": {
+          "reason": "user_denied"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true
+      },
+      "notes": "v0.4 §6.4：已拒绝再拒绝 → 200（幂等）。"
+    },
+    {
+      "name": "device-request-duplicate-create",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/device-requests",
+        "json": {
+          "accountId": "${accountId}",
+          "roles": [
+            "harness"
+          ],
+          "device": {
+            "pubkey": "iKvmvnhnv_wO1wnSuyp_OrAmOf8iZ4GXSxxvFIymQuM",
+            "name": "重复 pending 设备",
+            "platform": "windows"
+          },
+          "proof": {
+            "at": "${serverTime}"
+          }
+        }
+      },
+      "signWith": {
+        "seedHex": "0b178b1dd62a2053469d8e865b9ac2b1d47a50691d880716130c8690701a6e50",
+        "canonical": "pod-v4-device-request\n${accountId}\nharness\niKvmvnhnv_wO1wnSuyp_OrAmOf8iZ4GXSxxvFIymQuM\n${serverTime}",
+        "inject": "request.json.proof.signature"
+      },
+      "capture": {
+        "dupRequestId": "json.requestId",
+        "dupToken": "json.requestToken",
+        "dupDeviceId": "json.deviceId",
+        "dupFingerprint": "json.fingerprint"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "roles": [
+            "harness"
+          ],
+          "fingerprint": "76d1985ce2cbef3a",
+          "expiresAt": "$now+600000",
+          "serverTime": "$now"
+        },
+        "jsonAbsent": [
+          "code"
+        ]
+      },
+      "asserts": [
+        "json.requestId =~ /^dr[0-9]+$/",
+        "json.requestToken =~ /^[A-Za-z0-9_-]{22}$/",
+        "json.deviceId =~ /^d[0-9]+$/",
+        "json.fingerprint =~ /^[0-9a-f]{16}$/"
+      ],
+      "notes": "v0.4 §6.1：同 accountId+pubkey 的 pending 幂等创建。"
+    },
+    {
+      "name": "device-request-duplicate-rotate-token",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request",
+        "idempotent"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/device-requests",
+        "json": {
+          "accountId": "${accountId}",
+          "roles": [
+            "harness"
+          ],
+          "device": {
+            "pubkey": "iKvmvnhnv_wO1wnSuyp_OrAmOf8iZ4GXSxxvFIymQuM",
+            "name": "重复 pending 设备",
+            "platform": "windows"
+          },
+          "proof": {
+            "at": "${serverTime}"
+          }
+        }
+      },
+      "signWith": {
+        "seedHex": "0b178b1dd62a2053469d8e865b9ac2b1d47a50691d880716130c8690701a6e50",
+        "canonical": "pod-v4-device-request\n${accountId}\nharness\niKvmvnhnv_wO1wnSuyp_OrAmOf8iZ4GXSxxvFIymQuM\n${serverTime}",
+        "inject": "request.json.proof.signature"
+      },
+      "capture": {
+        "dup2RequestId": "json.requestId",
+        "dup2Token": "json.requestToken",
+        "dup2DeviceId": "json.deviceId",
+        "dup2Fingerprint": "json.fingerprint"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "roles": [
+            "harness"
+          ],
+          "fingerprint": "76d1985ce2cbef3a",
+          "expiresAt": "$now+600000",
+          "serverTime": "$now"
+        },
+        "jsonAbsent": [
+          "code"
+        ]
+      },
+      "asserts": [
+        "json.requestId =~ /^dr[0-9]+$/",
+        "json.requestToken =~ /^[A-Za-z0-9_-]{22}$/",
+        "json.deviceId =~ /^d[0-9]+$/",
+        "json.fingerprint =~ /^[0-9a-f]{16}$/"
+      ],
+      "notes": "幂等重取（响应丢失兜底）：同一 requestId/deviceId，requestToken 轮换，旧 token 立即失效。"
+    },
+    {
+      "name": "device-request-duplicate-same-request",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request",
+        "idempotent"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/device-requests/${dup2RequestId}",
+        "headers": {
+          "X-Device-Request-Token": "${dup2Token}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "requestId": "${dupRequestId}",
+          "state": "pending",
+          "deviceId": "${dupDeviceId}",
+          "roles": [
+            "harness"
+          ]
+        }
+      },
+      "asserts": [
+        "json.roles.length == 1"
+      ]
+    },
+    {
+      "name": "device-request-duplicate-old-token-404",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request",
+        "negative"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/device-requests/${dupRequestId}",
+        "headers": {
+          "X-Device-Request-Token": "${dupToken}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "device_request_not_found"
+        }
+      },
+      "notes": "旧 requestToken 在幂等重取后立即失效（v0.4 §6.1）→ 404 device_request_not_found。"
+    },
+    {
+      "name": "device-request-pending-limit-second",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/device-requests",
+        "json": {
+          "accountId": "${accountId}",
+          "roles": [
+            "harness"
+          ],
+          "device": {
+            "pubkey": "UhST-UNwBXzw2ffOngZfrDVlrz9vjJZCxXSxRu8RF38",
+            "name": "第二个 pending",
+            "platform": "linux"
+          },
+          "proof": {
+            "at": "${serverTime}"
+          }
+        }
+      },
+      "signWith": {
+        "seedHex": "b7493187658adc513edc7763950a32959e75bff41f3762cf0bc81e9a50800d00",
+        "canonical": "pod-v4-device-request\n${accountId}\nharness\nUhST-UNwBXzw2ffOngZfrDVlrz9vjJZCxXSxRu8RF38\n${serverTime}",
+        "inject": "request.json.proof.signature"
+      },
+      "capture": {
+        "limRequestId": "json.requestId",
+        "limToken": "json.requestToken",
+        "limDeviceId": "json.deviceId",
+        "limFingerprint": "json.fingerprint"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "roles": [
+            "harness"
+          ],
+          "fingerprint": "a27dcfccb03e2355",
+          "expiresAt": "$now+600000",
+          "serverTime": "$now"
+        },
+        "jsonAbsent": [
+          "code"
+        ]
+      },
+      "asserts": [
+        "json.requestId =~ /^dr[0-9]+$/",
+        "json.requestToken =~ /^[A-Za-z0-9_-]{22}$/",
+        "json.deviceId =~ /^d[0-9]+$/",
+        "json.fingerprint =~ /^[0-9a-f]{16}$/"
+      ],
+      "notes": "同账号 pending 上限 = 2（v0.4 §6.1，事务内校验）。"
+    },
+    {
+      "name": "device-request-pending-limit-reached",
+      "tags": [
+        "P1",
+        "auth",
+        "device-request",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/device-requests",
+        "json": {
+          "accountId": "${accountId}",
+          "roles": [
+            "harness"
+          ],
+          "device": {
+            "pubkey": "0IIfSuC8vST9i45aDNhwwwxn8cCeJhsIK2tH1nO7N6I",
+            "name": "第三条 pending",
+            "platform": "linux"
+          },
+          "proof": {
+            "at": "${serverTime}"
+          }
+        }
+      },
+      "signWith": {
+        "seedHex": "f957a02c46fb2bb6f466c081d31e4c363452c3044ce1556dc3cfaf914d0c0f7b",
+        "canonical": "pod-v4-device-request\n${accountId}\nharness\n0IIfSuC8vST9i45aDNhwwwxn8cCeJhsIK2tH1nO7N6I\n${serverTime}",
+        "inject": "request.json.proof.signature"
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "device_request_exists"
+        }
+      },
+      "notes": "已有 2 条 pending 时新建第三条 → 409 device_request_exists（v0.4 §6.1/§9.3）。"
+    },
+    {
+      "name": "recover-challenge",
+      "tags": [
+        "P1",
+        "auth",
+        "recover"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/recover/challenge",
+        "json": {
+          "accountId": "${accountId}",
+          "newDevicePubkey": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+          "newRecoveryPubkey": "CnJgNzbSgb3njbF9dC9chCkdw0FMyvU57e_MbDpggtg",
+          "newPasswordHash": "310b9865fd0288002c82f41817f59ebe99e00458ac46fb3eb4dc479828f27017"
+        }
+      },
+      "capture": {
+        "recNonce": "json.nonce",
+        "recAt": "json.at"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "at": "$now",
+          "expiresAt": "$now+120000"
+        }
+      },
+      "asserts": [
+        "json.nonce =~ /^[A-Za-z0-9_-]{43}$/"
+      ],
+      "notes": "v0.4 §3.3：challenge 绑定 (accountId,newDevicePubkey,newRecoveryPubkey,newPasswordHash)，TTL 120s、一次性、失败也消费；反枚举：accountId 形态合法即 200。"
+    },
+    {
+      "name": "recover-success",
+      "tags": [
+        "P1",
+        "auth",
+        "recover"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/recover",
+        "json": {
+          "accountId": "${accountId}",
+          "nonce": "${recNonce}",
+          "at": "${recAt}",
+          "newPassword": "recovered-horse-9",
+          "newRecoveryPubkey": "CnJgNzbSgb3njbF9dC9chCkdw0FMyvU57e_MbDpggtg",
+          "device": {
+            "pubkey": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+            "platform": "windows"
+          }
+        }
+      },
+      "signWith": {
+        "seedHex": "21a03676aefc600fafa55932c2ae1b8ad77ef670e52a9b6025030f208f9a8da5",
+        "canonical": "pod-v4-recover\n${accountId}\n11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\nCnJgNzbSgb3njbF9dC9chCkdw0FMyvU57e_MbDpggtg\n310b9865fd0288002c82f41817f59ebe99e00458ac46fb3eb4dc479828f27017\n${recNonce}\n${recAt}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "accountId": "${accountId}",
+          "role": "app",
+          "account": {
+            "accountId": "${accountId}",
+            "nickname": "新用户"
+          }
+        },
+        "jsonAbsent": [
+          "recoveryCode",
+          "recoverySeed",
+          "seed"
+        ]
+      },
+      "asserts": [
+        "json.token =~ /^[A-Za-z0-9_-]{43}$/",
+        "json.deviceId =~ /^d[0-9]+$/"
+      ],
+      "capture": {
+        "recoveredToken": "json.token",
+        "recoveredDeviceId": "json.deviceId"
+      },
+      "notes": "v0.4 §3.3：旧恢复私钥签 pod-v4-recover；成功后事务内吊销全部旧设备/token、建新 app 设备、替换密码与恢复公钥、作废 pending；响应不含任何恢复种子/码。"
+    },
+    {
+      "name": "recover-sse-account-recovered",
+      "tags": [
+        "P1",
+        "auth",
+        "recover",
+        "sse"
+      ],
+      "sseListen": {
+        "token": "${rotatedToken}",
+        "openBefore": "recover-success",
+        "timeoutMs": 5000
+      },
+      "expect": {
+        "sse": [
+          {
+            "kind": "closed",
+            "reason": "account_recovered"
+          }
+        ]
+      },
+      "notes": "找回成功吊销该账号全部旧设备/连接；SSE 推 closed{account_recovered}（v0.4 §3.3/§9.4）。"
+    },
+    {
+      "name": "recover-new-token-works",
+      "tags": [
+        "P1",
+        "auth",
+        "recover"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/me",
+        "headers": {
+          "Authorization": "Bearer ${recoveredToken}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "account": {
+            "accountId": "${accountId}"
+          },
+          "device": {
+            "deviceId": "${recoveredDeviceId}",
+            "name": "Pod桌面端"
+          },
+          "token": {
+            "role": "app"
+          }
+        }
+      }
+    },
+    {
+      "name": "recover-old-token-401",
+      "tags": [
+        "P1",
+        "auth",
+        "recover",
+        "negative"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/me",
+        "headers": {
+          "Authorization": "Bearer ${rotatedToken}"
+        }
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_token"
+        }
+      },
+      "notes": "找回成功吊销该账号全部旧 token（含 rotatedToken）。"
+    },
+    {
+      "name": "recover-old-password-challenge",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/challenge",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "${recoveredDeviceId}"
+        }
+      },
+      "capture": {
+        "opNonce": "json.nonce",
+        "opAt": "json.at"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "at": "$now",
+          "expiresAt": "$now+120000"
+        }
+      },
+      "asserts": [
+        "json.nonce =~ /^[A-Za-z0-9_-]{43}$/"
+      ]
+    },
+    {
+      "name": "recover-old-password-401",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/login/password",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "${recoveredDeviceId}",
+          "nonce": "${opNonce}",
+          "at": "${opAt}",
+          "password": "correct-horse-9"
+        }
+      },
+      "signWith": {
+        "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "canonical": "pod-v4-password-login\n${accountId}\n${recoveredDeviceId}\napp\n${opNonce}\n${opAt}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_credentials"
+        }
+      },
+      "notes": "找回会重置密码：旧密码立即失效（v0.4 §3.3）。"
+    },
+    {
+      "name": "recover-new-password-challenge",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/challenge",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "${recoveredDeviceId}"
+        }
+      },
+      "capture": {
+        "npNonce": "json.nonce",
+        "npAt": "json.at"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "at": "$now",
+          "expiresAt": "$now+120000"
+        }
+      },
+      "asserts": [
+        "json.nonce =~ /^[A-Za-z0-9_-]{43}$/"
+      ]
+    },
+    {
+      "name": "recover-new-password-login",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/login/password",
+        "json": {
+          "accountId": "${accountId}",
+          "deviceId": "${recoveredDeviceId}",
+          "nonce": "${npNonce}",
+          "at": "${npAt}",
+          "password": "recovered-horse-9"
+        }
+      },
+      "signWith": {
+        "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "canonical": "pod-v4-password-login\n${accountId}\n${recoveredDeviceId}\napp\n${npNonce}\n${npAt}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "role": "app",
+          "deviceId": "${recoveredDeviceId}",
+          "account": {
+            "accountId": "${accountId}"
+          },
+          "serverTime": "$now"
+        }
+      },
+      "asserts": [
+        "json.token =~ /^[A-Za-z0-9_-]{43}$/"
+      ],
+      "capture": {
+        "recoveredLoginToken": "json.token"
+      },
+      "notes": "新密码 + 新设备签名可密码登录（v0.4 §3.3/§5）。"
+    },
+    {
+      "name": "recover-new-token-replaced-401",
+      "tags": [
+        "P1",
+        "auth",
+        "recover",
+        "negative"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/me",
+        "headers": {
+          "Authorization": "Bearer ${recoveredToken}"
+        }
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_token"
+        }
+      }
+    },
+    {
+      "name": "recover-old-seed-challenge",
+      "tags": [
+        "P1",
+        "auth",
+        "recover"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/recover/challenge",
+        "json": {
+          "accountId": "${accountId}",
+          "newDevicePubkey": "KIj8rzJ_4L1hwT8IyPX11GCl50JQ5O59Fmzo2H0qgjs",
+          "newRecoveryPubkey": "2EE1VxdYDebL_i4J30_IJWSxsoWy605cWOTwRpYnH28",
+          "newPasswordHash": "d0df1a603bb925f0ef24310204390ad5b16709213d9c85c4ac8eb4831cb5f621"
+        }
+      },
+      "capture": {
+        "osNonce": "json.nonce",
+        "osAt": "json.at"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "at": "$now",
+          "expiresAt": "$now+120000"
+        }
+      },
+      "asserts": [
+        "json.nonce =~ /^[A-Za-z0-9_-]{43}$/"
+      ]
+    },
+    {
+      "name": "recover-old-seed-401",
+      "tags": [
+        "P1",
+        "auth",
+        "recover",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/recover",
+        "json": {
+          "accountId": "${accountId}",
+          "nonce": "${osNonce}",
+          "at": "${osAt}",
+          "newPassword": "recovered-horse-10",
+          "newRecoveryPubkey": "2EE1VxdYDebL_i4J30_IJWSxsoWy605cWOTwRpYnH28",
+          "device": {
+            "pubkey": "KIj8rzJ_4L1hwT8IyPX11GCl50JQ5O59Fmzo2H0qgjs",
+            "platform": "windows"
+          }
+        }
+      },
+      "signWith": {
+        "seedHex": "21a03676aefc600fafa55932c2ae1b8ad77ef670e52a9b6025030f208f9a8da5",
+        "canonical": "pod-v4-recover\n${accountId}\nKIj8rzJ_4L1hwT8IyPX11GCl50JQ5O59Fmzo2H0qgjs\n2EE1VxdYDebL_i4J30_IJWSxsoWy605cWOTwRpYnH28\nd0df1a603bb925f0ef24310204390ad5b16709213d9c85c4ac8eb4831cb5f621\n${osNonce}\n${osAt}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_credentials"
+        }
+      },
+      "notes": "旧恢复种子立即失效：服务端已换新恢复公钥，旧私钥签名 → 401 invalid_credentials；失败不改状态。"
+    },
+    {
+      "name": "recover-new-seed-challenge",
+      "tags": [
+        "P1",
+        "auth",
+        "recover"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/recover/challenge",
+        "json": {
+          "accountId": "${accountId}",
+          "newDevicePubkey": "KIj8rzJ_4L1hwT8IyPX11GCl50JQ5O59Fmzo2H0qgjs",
+          "newRecoveryPubkey": "2EE1VxdYDebL_i4J30_IJWSxsoWy605cWOTwRpYnH28",
+          "newPasswordHash": "d0df1a603bb925f0ef24310204390ad5b16709213d9c85c4ac8eb4831cb5f621"
+        }
+      },
+      "capture": {
+        "nsNonce": "json.nonce",
+        "nsAt": "json.at"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "at": "$now",
+          "expiresAt": "$now+120000"
+        }
+      },
+      "asserts": [
+        "json.nonce =~ /^[A-Za-z0-9_-]{43}$/"
+      ]
+    },
+    {
+      "name": "recover-new-seed-success",
+      "tags": [
+        "P1",
+        "auth",
+        "recover"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/recover",
+        "json": {
+          "accountId": "${accountId}",
+          "nonce": "${nsNonce}",
+          "at": "${nsAt}",
+          "newPassword": "recovered-horse-10",
+          "newRecoveryPubkey": "2EE1VxdYDebL_i4J30_IJWSxsoWy605cWOTwRpYnH28",
+          "device": {
+            "pubkey": "KIj8rzJ_4L1hwT8IyPX11GCl50JQ5O59Fmzo2H0qgjs",
+            "platform": "windows"
+          }
+        }
+      },
+      "signWith": {
+        "seedHex": "4ea17fedef1085e4201ca2c9dd363802fc10f88e6ed73b628f6ec40152959d7b",
+        "canonical": "pod-v4-recover\n${accountId}\nKIj8rzJ_4L1hwT8IyPX11GCl50JQ5O59Fmzo2H0qgjs\n2EE1VxdYDebL_i4J30_IJWSxsoWy605cWOTwRpYnH28\nd0df1a603bb925f0ef24310204390ad5b16709213d9c85c4ac8eb4831cb5f621\n${nsNonce}\n${nsAt}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "accountId": "${accountId}",
+          "role": "app",
+          "account": {
+            "accountId": "${accountId}",
+            "nickname": "新用户"
+          }
+        },
+        "jsonAbsent": [
+          "recoveryCode",
+          "recoverySeed",
+          "seed"
+        ]
+      },
+      "asserts": [
+        "json.token =~ /^[A-Za-z0-9_-]{43}$/",
+        "json.deviceId =~ /^d[0-9]+$/"
+      ],
+      "capture": {
+        "recoveredToken": "json.token",
+        "recoveredDeviceId": "json.deviceId"
+      },
+      "notes": "新恢复私钥有效：第二次找回成功，accountId 不变、旧 token 再次全部吊销。"
+    },
+    {
+      "name": "recover-latest-token-works",
+      "tags": [
+        "P1",
+        "auth",
+        "recover"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/me",
+        "headers": {
+          "Authorization": "Bearer ${recoveredToken}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "account": {
+            "accountId": "${accountId}"
+          },
+          "device": {
+            "deviceId": "${recoveredDeviceId}",
+            "name": "Pod桌面端"
+          }
+        }
+      }
+    },
+    {
+      "name": "recover-previous-token-401",
+      "tags": [
+        "P1",
+        "auth",
+        "recover",
+        "negative"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/me",
+        "headers": {
+          "Authorization": "Bearer ${recoveredLoginToken}"
+        }
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_token"
+        }
+      }
+    },
+    {
+      "name": "recover-bad-signature-challenge",
+      "tags": [
+        "P1",
+        "auth",
+        "recover"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/recover/challenge",
+        "json": {
+          "accountId": "${accountId}",
+          "newDevicePubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+          "newRecoveryPubkey": "2EE1VxdYDebL_i4J30_IJWSxsoWy605cWOTwRpYnH28",
+          "newPasswordHash": "0974b3fab756b5a1617e092c44c12aa75e1b4961ac687062fb84d388cf43c168"
+        }
+      },
+      "capture": {
+        "bsNonce": "json.nonce",
+        "bsAt": "json.at"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "at": "$now",
+          "expiresAt": "$now+120000"
+        }
+      },
+      "asserts": [
+        "json.nonce =~ /^[A-Za-z0-9_-]{43}$/"
+      ]
+    },
+    {
+      "name": "recover-bad-signature-401",
+      "tags": [
+        "P1",
+        "auth",
+        "recover",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/recover",
+        "json": {
+          "accountId": "${accountId}",
+          "nonce": "${bsNonce}",
+          "at": "${bsAt}",
+          "newPassword": "recovered-horse-11",
+          "newRecoveryPubkey": "2EE1VxdYDebL_i4J30_IJWSxsoWy605cWOTwRpYnH28",
+          "device": {
+            "pubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+            "platform": "windows"
+          }
+        }
+      },
+      "signWith": {
+        "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "canonical": "pod-v4-recover\n${accountId}\nPUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw\n2EE1VxdYDebL_i4J30_IJWSxsoWy605cWOTwRpYnH28\n0974b3fab756b5a1617e092c44c12aa75e1b4961ac687062fb84d388cf43c168\n${bsNonce}\n${bsAt}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_credentials"
+        }
+      },
+      "notes": "非恢复私钥签名 → 401 invalid_credentials；失败旧状态不变（challenge 一次性消费）。"
+    },
+    {
+      "name": "recover-state-unchanged-token-works",
+      "tags": [
+        "P1",
+        "auth",
+        "recover"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/me",
+        "headers": {
+          "Authorization": "Bearer ${recoveredToken}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "account": {
+            "accountId": "${accountId}"
+          }
+        }
+      }
+    },
+    {
+      "name": "recover-challenge-invalid-recovery-pubkey-400",
+      "tags": [
+        "P1",
+        "auth",
+        "recover",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/recover/challenge",
+        "json": {
+          "accountId": "${accountId}",
+          "newDevicePubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+          "newRecoveryPubkey": "AAAA",
+          "newPasswordHash": "0974b3fab756b5a1617e092c44c12aa75e1b4961ac687062fb84d388cf43c168"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_recovery_pubkey"
+        }
+      }
+    },
+    {
+      "name": "recover-challenge-invalid-device-pubkey-400",
+      "tags": [
+        "P1",
+        "auth",
+        "recover",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/recover/challenge",
+        "json": {
+          "accountId": "${accountId}",
+          "newDevicePubkey": "AAAA",
+          "newRecoveryPubkey": "2EE1VxdYDebL_i4J30_IJWSxsoWy605cWOTwRpYnH28",
+          "newPasswordHash": "0974b3fab756b5a1617e092c44c12aa75e1b4961ac687062fb84d388cf43c168"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_pubkey"
+        }
+      }
+    },
+    {
+      "name": "recover-challenge-invalid-password-hash-400",
+      "tags": [
+        "P1",
+        "auth",
+        "recover",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/recover/challenge",
+        "json": {
+          "accountId": "${accountId}",
+          "newDevicePubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+          "newRecoveryPubkey": "2EE1VxdYDebL_i4J30_IJWSxsoWy605cWOTwRpYnH28",
+          "newPasswordHash": "not-a-sha256-hex"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_password"
+        }
+      },
+      "notes": "newPasswordHash 必须是 64 位小写 hex（SHA-256）；格式非法 → 400 invalid_password。"
+    },
+    {
+      "name": "recover-unknown-account-challenge-200",
+      "tags": [
+        "P1",
+        "auth",
+        "recover",
+        "anti-enumeration"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/recover/challenge",
+        "json": {
+          "accountId": "acc0000000099",
+          "newDevicePubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+          "newRecoveryPubkey": "2EE1VxdYDebL_i4J30_IJWSxsoWy605cWOTwRpYnH28",
+          "newPasswordHash": "0974b3fab756b5a1617e092c44c12aa75e1b4961ac687062fb84d388cf43c168"
+        }
+      },
+      "capture": {
+        "unknownNonce": "json.nonce",
+        "unknownAt": "json.at"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "at": "$now",
+          "expiresAt": "$now+120000"
+        }
+      },
+      "asserts": [
+        "json.nonce =~ /^[A-Za-z0-9_-]{43}$/"
+      ],
+      "notes": "反枚举：accountId 形态合法但账号不存在也返回 200 + 随机 nonce（v0.4 §3.3）。"
+    },
+    {
+      "name": "recover-unknown-account-401",
+      "tags": [
+        "P1",
+        "auth",
+        "recover",
+        "negative",
+        "anti-enumeration"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/recover",
+        "json": {
+          "accountId": "${accountId}",
+          "nonce": "${unknownNonce}",
+          "at": "${unknownAt}",
+          "newPassword": "recovered-horse-11",
+          "newRecoveryPubkey": "2EE1VxdYDebL_i4J30_IJWSxsoWy605cWOTwRpYnH28",
+          "device": {
+            "pubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+            "platform": "windows"
+          }
+        }
+      },
+      "signWith": {
+        "seedHex": "c7937499fdb482490d8d4f53faa330fed127c2222890a6b4d3e38d7c222fd5dc",
+        "canonical": "pod-v4-recover\n${accountId}\nPUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw\n2EE1VxdYDebL_i4J30_IJWSxsoWy605cWOTwRpYnH28\n0974b3fab756b5a1617e092c44c12aa75e1b4961ac687062fb84d388cf43c168\n${unknownNonce}\n${unknownAt}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_credentials"
+        }
+      },
+      "notes": "账号不存在/恢复公钥不匹配统一 401 invalid_credentials（不区分）。"
+    },
+    {
+      "name": "recover-invalid-account-id-401",
+      "tags": [
+        "P1",
+        "auth",
+        "recover",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/recover",
+        "json": {
+          "accountId": "u1",
+          "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "at": 0,
+          "signature": "",
+          "newPassword": "recovered-horse-11",
+          "newRecoveryPubkey": "2EE1VxdYDebL_i4J30_IJWSxsoWy605cWOTwRpYnH28",
+          "device": {
+            "pubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw"
+          }
+        }
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_credentials"
+        }
+      },
+      "notes": "旧格式 accountId（u1）不接受；格式错误不进入失败桶。"
+    },
+    {
+      "name": "recover-invalid-password-challenge",
+      "tags": [
+        "P1",
+        "auth",
+        "recover"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/recover/challenge",
+        "json": {
+          "accountId": "${accountId}",
+          "newDevicePubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+          "newRecoveryPubkey": "2EE1VxdYDebL_i4J30_IJWSxsoWy605cWOTwRpYnH28",
+          "newPasswordHash": "f9b0078b5df596d2ea19010c001bbd009e651de2c57e8fb7e355f31eb9d3f739"
+        }
+      },
+      "capture": {
+        "ipNonce": "json.nonce",
+        "ipAt": "json.at"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "at": "$now",
+          "expiresAt": "$now+120000"
+        }
+      },
+      "asserts": [
+        "json.nonce =~ /^[A-Za-z0-9_-]{43}$/"
+      ],
+      "notes": "challenge 接受任意合法 SHA-256 hex；新密码规则在 recover 签名校验后判定（v0.4 §3.3）。"
+    },
+    {
+      "name": "recover-invalid-password-400",
+      "tags": [
+        "P1",
+        "auth",
+        "recover",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/recover",
+        "json": {
+          "accountId": "${accountId}",
+          "nonce": "${ipNonce}",
+          "at": "${ipAt}",
+          "newPassword": "short",
+          "newRecoveryPubkey": "2EE1VxdYDebL_i4J30_IJWSxsoWy605cWOTwRpYnH28",
+          "device": {
+            "pubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+            "platform": "windows"
+          }
+        }
+      },
+      "signWith": {
+        "seedHex": "c7937499fdb482490d8d4f53faa330fed127c2222890a6b4d3e38d7c222fd5dc",
+        "canonical": "pod-v4-recover\n${accountId}\nPUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw\n2EE1VxdYDebL_i4J30_IJWSxsoWy605cWOTwRpYnH28\nf9b0078b5df596d2ea19010c001bbd009e651de2c57e8fb7e355f31eb9d3f739\n${ipNonce}\n${ipAt}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_password"
+        }
+      },
+      "notes": "签名校验通过后才是新密码规则（400 invalid_password），不吊销任何设备。"
+    },
+    {
+      "name": "logout-latest-device",
+      "tags": [
+        "P1",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/logout",
+        "headers": {
+          "Authorization": "Bearer ${recoveredToken}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true
+      }
+    },
+    {
+      "name": "logged-out-token-401",
+      "tags": [
+        "P1",
+        "auth",
+        "negative"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/auth/me",
+        "headers": {
+          "Authorization": "Bearer ${recoveredToken}"
+        }
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_token"
+        }
+      }
+    },
+    {
+      "name": "login-pinned-vector-exact",
+      "tags": [
+        "P1",
+        "auth",
+        "requiresTestHook"
+      ],
+      "mocks": {
+        "clockMs": 1766580000000,
+        "challenge": {
+          "nonce": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+          "at": 1766580000000,
+          "expiresAt": 1766580120000
+        }
+      },
+      "request": {
+        "method": "POST",
+        "path": "/auth/challenge",
+        "json": {
+          "accountId": "acc0000000001",
+          "deviceId": "d6"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "jsonExact": {
+          "ok": true,
+          "nonce": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+          "at": 1766580000000,
+          "expiresAt": 1766580120000
+        }
+      },
+      "notes": "requiresTestHook：harness 固定服务端时钟与挑战 nonce；pinned 账号 acc0000000001/d6 由下一 case setup 注入。"
+    },
+    {
+      "name": "login-pinned-vector-exact-signature",
+      "tags": [
+        "P1",
+        "auth",
+        "requiresTestHook"
+      ],
+      "setup": {
+        "action": "seedPinnedAccount",
+        "accountId": "acc0000000001",
+        "deviceId": "d6",
+        "pubkey": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+        "recoveryPubkey": "JnjAsAFZfVs1OegbxtQvMuaZxf66HN5XvQuVeDw0Fq4",
+        "nickname": "固定向量账号"
+      },
+      "request": {
+        "method": "POST",
+        "path": "/auth/login",
+        "json": {
+          "accountId": "acc0000000001",
+          "deviceId": "d6",
+          "nonce": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+          "at": 1766580000000,
+          "signature": "19Fp8DF3WsG-q5UAXS7totkP1bFhqhun0rQWGfUywU190BFtDnHIEAc8gBMeyb4FP-CMjDd9RS4rpy7k5B1hBw"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "role": "app",
+          "deviceId": "d6",
+          "account": {
+            "accountId": "acc0000000001",
+            "nickname": "固定向量账号"
+          }
+        }
+      },
+      "notes": "固定签名 = auth/01 materials.canonicalLogin.signatureBase64url（含 role app，v0.4 §5）；pinned 账号带 recovery_pubkey/app 角色/fingerprint。"
+    },
+    {
+      "name": "login-pinned-replay-401",
+      "tags": [
+        "P1",
+        "auth",
+        "requiresTestHook",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/login",
+        "json": {
+          "accountId": "acc0000000001",
+          "deviceId": "d6",
+          "nonce": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+          "at": 1766580000000,
+          "signature": "19Fp8DF3WsG-q5UAXS7totkP1bFhqhun0rQWGfUywU190BFtDnHIEAc8gBMeyb4FP-CMjDd9RS4rpy7k5B1hBw"
+        }
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "challenge_expired"
+        }
+      },
+      "notes": "同一 nonce + 同一签名重放必须 401（一次性 nonce；nonce 校验先于账号存在性）。"
+    },
+    {
+      "name": "login-request-at-mismatch-401",
+      "tags": [
+        "P1",
+        "auth",
+        "requiresTestHook",
+        "negative"
+      ],
+      "mocks": {
+        "clockMs": 1766580000000,
+        "challenge": {
+          "nonce": "X6tVISEzMXsrKuOx3BcWpGna176egQUiLVfYOrK99oU",
+          "at": 1766580000000,
+          "expiresAt": 1766580120000
+        }
+      },
+      "request": {
+        "method": "POST",
+        "path": "/auth/challenge",
+        "json": {
+          "accountId": "acc0000000001",
+          "deviceId": "d6"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "jsonExact": {
+          "ok": true,
+          "nonce": "X6tVISEzMXsrKuOx3BcWpGna176egQUiLVfYOrK99oU",
+          "at": 1766580000000,
+          "expiresAt": 1766580120000
+        }
+      },
+      "notes": "为下一 case 注入第二条固定挑战（固定 nonce2）。"
+    },
+    {
+      "name": "login-at-mismatch-401",
+      "tags": [
+        "P1",
+        "auth",
+        "requiresTestHook",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/login",
+        "json": {
+          "accountId": "acc0000000001",
+          "deviceId": "d6",
+          "nonce": "X6tVISEzMXsrKuOx3BcWpGna176egQUiLVfYOrK99oU",
+          "at": 1766580000001,
+          "signature": "19Fp8DF3WsG-q5UAXS7totkP1bFhqhun0rQWGfUywU190BFtDnHIEAc8gBMeyb4FP-CMjDd9RS4rpy7k5B1hBw"
+        }
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "challenge_expired"
+        }
+      },
+      "notes": "请求 at 与存储 at 不等 → 401 challenge_expired；服务端不采信请求体拼接 canonical。"
+    },
+    {
+      "name": "recover-challenge-seed-only",
+      "tags": [
+        "P1",
+        "auth",
+        "recover"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/recover/challenge",
+        "json": {
+          "recoveryPubkey": "2EE1VxdYDebL_i4J30_IJWSxsoWy605cWOTwRpYnH28",
+          "newDevicePubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+          "newRecoveryPubkey": "CnJgNzbSgb3njbF9dC9chCkdw0FMyvU57e_MbDpggtg",
+          "newPasswordHash": "310b9865fd0288002c82f41817f59ebe99e00458ac46fb3eb4dc479828f27017"
+        }
+      },
+      "capture": {
+        "seedAccountId": "json.accountId",
+        "seedNonce": "json.nonce",
+        "seedAt": "json.at"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "accountId": "${accountId}",
+          "at": "$now",
+          "expiresAt": "$now+120000"
+        }
+      },
+      "asserts": [
+        "json.nonce =~ /^[A-Za-z0-9_-]{43}$/"
+      ],
+      "notes": "v0.4 §3.3 种子找回：challenge 只带 recoveryPubkey（不带 accountId），服务端按恢复公钥解析账号并在响应回显 accountId；客户端用该 accountId 签 recover canonical。"
+    },
+    {
+      "name": "recover-success-seed-only",
+      "tags": [
+        "P1",
+        "auth",
+        "recover"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/recover",
+        "json": {
+          "accountId": "${seedAccountId}",
+          "nonce": "${seedNonce}",
+          "at": "${seedAt}",
+          "newPassword": "recovered-horse-9",
+          "newRecoveryPubkey": "CnJgNzbSgb3njbF9dC9chCkdw0FMyvU57e_MbDpggtg",
+          "device": {
+            "pubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+            "platform": "windows"
+          }
+        }
+      },
+      "signWith": {
+        "seedHex": "c7937499fdb482490d8d4f53faa330fed127c2222890a6b4d3e38d7c222fd5dc",
+        "canonical": "pod-v4-recover\n${seedAccountId}\nPUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw\nCnJgNzbSgb3njbF9dC9chCkdw0FMyvU57e_MbDpggtg\n310b9865fd0288002c82f41817f59ebe99e00458ac46fb3eb4dc479828f27017\n${seedNonce}\n${seedAt}",
+        "inject": "request.json.signature"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "accountId": "${accountId}",
+          "role": "app",
+          "account": {
+            "accountId": "${accountId}",
+            "nickname": "新用户"
+          }
+        },
+        "jsonAbsent": [
+          "recoveryCode",
+          "recoverySeed",
+          "seed"
+        ]
+      },
+      "asserts": [
+        "json.token =~ /^[A-Za-z0-9_-]{43}$/",
+        "json.deviceId =~ /^d[0-9]+$/"
+      ],
+      "capture": {
+        "seedRecoveredToken": "json.token",
+        "seedRecoveredDeviceId": "json.deviceId"
+      },
+      "notes": "只凭恢复种子找回：challenge 已解析 accountId；recover 用响应 accountId 签 canonical，成功换新设备/恢复公钥并吊销旧设备；全程不需要用户输入 accountId。"
+    }
+  ],
+  "precondition": {
+    "database": "fresh",
+    "note": "空库启动：设备号段从 0 开始，首个设备必为 d1；accountId 由服务端 CSPRNG 随机生成 13 字符（本 pack 在 register-success 捕获后复用，不假设固定值）；不要加载 seed/base.json。",
+    "config": {
+      "registration.mode": "open",
+      "auth.maxDevicesPerAccount": 10,
+      "auth.nonceTtlMs": 120000,
+      "auth.challengeIpPerMin": 100000,
+      "auth.loginIpPerMin": 100000,
+      "auth.loginAccountPerWindow": 100000,
+      "auth.recoverIpPerHour": 100000,
+      "auth.recoverGlobalPerHour": 100000,
+      "auth.deviceRequestCreateIpPerMin": 100000,
+      "auth.deviceRequestCreateIpPerHour": 100000,
+      "auth.deviceRequestCreateGlobalPerHour": 100000,
+      "auth.deviceRequestCreateHarnessIpPerHour": 100000,
+      "auth.deviceRequestPollPerMin": 100000,
+      "auth.deviceRequestTrustedPerMin": 100000,
+      "auth.deviceRequestAccountFailurePerHour": 100000
+    }
+  }
+}

@@ -1,0 +1,305 @@
+{
+  "kind": "pack",
+  "pack": "info/01-readyz-info",
+  "fixturesVersion": "4.4.1",
+  "protocol": 4,
+  "phase": "P1",
+  "given": ["seed/base"],
+  "precondition": {
+    "load": "seed/base.json",
+    "config": {
+      "registration.mode": "open",
+      "auth.maxDevicesPerAccount": 10
+    },
+    "note": "本 pack 只读 /info、/healthz、/readyz，不改变数据库；/readyz 的故障组合由 setup 注入（不可执行时按 status+code+checks[] 形状静态对拍）。"
+  },
+  "description": "/info 与 /readyz 的 P1 冻结结构（草案 §10.1）：/info 版本闸门 protocol=4、registrationMode 三态、serverTime、maxDevicesPerAccount、limits 7 字段默认值；/healthz 存活不触达 DB；/readyz 固定 7 项 checks 顺序 db,schema,dataDir,disk,wal,backup,sse，全绿 200 / 任一失败 503 unavailable + checks[]。",
+  "infoContract": {
+    "protocol": 4,
+    "protocolIsSoleVersionGate": true,
+    "versionDisplayOnly": true,
+    "registrationModes": ["open", "code", "closed"],
+    "limitsFields": [
+      "fileMaxBytes",
+      "attachmentQuotaBytes",
+      "attachmentPendingTtlMs",
+      "driveFileMaxBytes",
+      "driveQuotaBytes",
+      "maxAttachmentsPerMessage",
+      "driveListLimit"
+    ],
+    "limitsDefaults": {
+      "fileMaxBytes": 104857600,
+      "attachmentQuotaBytes": 1073741824,
+      "attachmentPendingTtlMs": 3600000,
+      "driveFileMaxBytes": 104857600,
+      "driveQuotaBytes": 1073741824,
+      "maxAttachmentsPerMessage": 10,
+      "driveListLimit": { "default": 50, "max": 200 }
+    }
+  },
+  "readyzContract": {
+    "checkOrder": ["db", "schema", "dataDir", "disk", "wal", "backup", "sse"],
+    "fixedOrder": true,
+    "appendNewChecksOnlyAtEnd": true,
+    "successStatus": 200,
+    "failureStatus": 503,
+    "failureCode": "unavailable",
+    "failureMessage": "服务未就绪",
+    "readOnlyProbe": true,
+    "detailOptional": true,
+    "detailMustNotLeak": ["absolutePath", "token", "internalError"]
+  },
+  "cases": [
+    {
+      "name": "healthz-liveness",
+      "tags": ["P1", "ops"],
+      "request": {
+        "method": "GET",
+        "path": "/healthz"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "jsonExact": {
+          "ok": true
+        },
+        "jsonKeys": {
+          "required": ["ok"],
+          "optional": []
+        }
+      },
+      "asserts": [
+        "absent(json.checks)"
+      ],
+      "notes": "liveness：进程存活即 200 {ok:true}；不触达 DB、不返回 checks[]（草案 §10 / S5 §8.1）。公开端点不鉴权。"
+    },
+    {
+      "name": "info-public-frozen-shape",
+      "tags": ["P1", "ops", "info"],
+      "request": {
+        "method": "GET",
+        "path": "/info"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "protocol": 4,
+          "registrationMode": "open",
+          "serverTime": "$now",
+          "maxDevicesPerAccount": 10,
+          "limits": {
+            "fileMaxBytes": 104857600,
+            "attachmentQuotaBytes": 1073741824,
+            "attachmentPendingTtlMs": 3600000,
+            "driveFileMaxBytes": 104857600,
+            "driveQuotaBytes": 1073741824,
+            "maxAttachmentsPerMessage": 10,
+            "driveListLimit": {
+              "default": 50,
+              "max": 200
+            }
+          }
+        },
+        "jsonKeys": {
+          "required": [
+            "ok",
+            "protocol",
+            "name",
+            "version",
+            "registrationMode",
+            "serverTime",
+            "maxDevicesPerAccount",
+            "limits"
+          ],
+          "optional": []
+        },
+        "jsonAbsent": ["token", "pubkey", "signature", "password"]
+      },
+      "asserts": [
+        "json.protocol == 4",
+        "json.serverTime >= $now-5000 && json.serverTime <= $now+5000",
+        "json.maxDevicesPerAccount == 10",
+        "json.limits.fileMaxBytes == 104857600",
+        "json.limits.attachmentQuotaBytes == 1073741824",
+        "json.limits.attachmentPendingTtlMs == 3600000",
+        "json.limits.driveFileMaxBytes == 104857600",
+        "json.limits.driveQuotaBytes == 1073741824",
+        "json.limits.maxAttachmentsPerMessage == 10",
+        "json.limits.driveListLimit.default == 50",
+        "json.limits.driveListLimit.max == 200",
+        "json.name.length >= 1",
+        "json.version.length >= 1"
+      ],
+      "notes": "P1 冻结结构（草案 §10.1）：protocol=4 是唯一协议版本闸门；version 仅展示、不参与协议判定；limits 字段与默认值见草案 §9.4/06 §3.5，服务端判定为唯一权威。name 由构建注入，只断言非空；serverTime 用于客户端算 offset（±5s 容差）。"
+    },
+    {
+      "name": "info-limits-are-file-domain-only",
+      "tags": ["P1", "ops", "info", "contract"],
+      "request": {
+        "method": "GET",
+        "path": "/info"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true
+      },
+      "asserts": [
+        "has(json.limits)",
+        "has(json.limits.driveListLimit)",
+        "json.limits.driveListLimit.default <= json.limits.driveListLimit.max",
+        "json.limits.attachmentPendingTtlMs > 0"
+      ],
+      "notes": "limits 只承载文件域字段（06 §3.5）；消息发送限流（§4.7）不在 limits 内，故本 pack 不对其做出现性断言。新增 limits 字段须先回填草案 §10.1 并升协议 minor，禁止实现自行扩展上线。"
+    },
+    {
+      "name": "info-registration-mode-open",
+      "tags": ["P1", "ops", "info"],
+      "request": {
+        "method": "GET",
+        "path": "/info"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "registrationMode": "open"
+        }
+      },
+      "notes": "precondition 配置 registration.mode=open；本 case 同时守卫「客户端只看 protocol、不看版本串」：注册门禁以 registrationMode 为准，version 串不参与判定。"
+    },
+    {
+      "name": "info-registration-mode-enumeration",
+      "tags": ["P1", "ops", "info", "contract"],
+      "expect": {
+        "enum": {
+          "field": "registrationMode",
+          "values": ["open", "code", "closed"],
+          "exact": true
+        }
+      },
+      "notes": "registrationMode 全量枚举（草案 §10.1）；default=code（§2.2），不得出现其它取值（如 invite/close）。"
+    },
+    {
+      "name": "readyz-all-checks-ok",
+      "tags": ["P1", "ops", "readyz"],
+      "request": {
+        "method": "GET",
+        "path": "/readyz"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "checks": [
+            { "name": "db", "ok": true },
+            { "name": "schema", "ok": true },
+            { "name": "dataDir", "ok": true },
+            { "name": "disk", "ok": true },
+            { "name": "wal", "ok": true },
+            { "name": "backup", "ok": true },
+            { "name": "sse", "ok": true }
+          ]
+        },
+        "jsonKeys": {
+          "required": ["ok", "checks"],
+          "optional": []
+        },
+        "jsonAbsent": ["code", "message"]
+      },
+      "asserts": [
+        "json.checks.length == 7",
+        "json.checks[0].name == \"db\"",
+        "json.checks[0].ok == true",
+        "json.checks[1].name == \"schema\"",
+        "json.checks[1].ok == true",
+        "json.checks[2].name == \"dataDir\"",
+        "json.checks[2].ok == true",
+        "json.checks[3].name == \"disk\"",
+        "json.checks[3].ok == true",
+        "json.checks[4].name == \"wal\"",
+        "json.checks[4].ok == true",
+        "json.checks[5].name == \"backup\"",
+        "json.checks[5].ok == true",
+        "json.checks[6].name == \"sse\"",
+        "json.checks[6].ok == true"
+      ],
+      "notes": "全绿 → 200 {ok:true, checks[]}；成功响应不带 code/message（失败信封字段只在失败时出现）。checks[] 顺序固定 db,schema,dataDir,disk,wal,backup,sse（草案 §10.1，N2 #1）。公开、不鉴权；只读探测、不写库、不触发迁移。"
+    },
+    {
+      "name": "readyz-checks-enumeration",
+      "tags": ["P1", "ops", "readyz", "contract"],
+      "expect": {
+        "enum": {
+          "field": "readyz.checks.name",
+          "values": ["db", "schema", "dataDir", "disk", "wal", "backup", "sse"],
+          "exact": true
+        }
+      },
+      "notes": "checks[].name 全量枚举 + 固定顺序（草案 §10.1）；后续新增检查项只能追加到末尾并升协议 minor，不得插队或改名。"
+    },
+    {
+      "name": "readyz-check-shape-detail-optional",
+      "tags": ["P1", "ops", "readyz", "contract"],
+      "request": {
+        "method": "GET",
+        "path": "/readyz"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true
+      },
+      "asserts": [
+        "json.checks[0].name =~ /^[A-Za-z]+$/",
+        "json.checks[0].ok == true",
+        "has(json.checks[0].name) && has(json.checks[0].ok)"
+      ],
+      "notes": "check 对象最小形状 {name, ok}；detail 可选（ok=false 时建议给出机读原因）。detail 不得回显绝对路径/token/内部错误栈——该内容约束无白名单枚举，fixtures 只断言「存在性可选」，具体文案由服务端实现测试补充（见 README §9 待补项）。"
+    },
+    {
+      "name": "readyz-degraded-503-shape",
+      "tags": ["P1", "ops", "readyz", "negative", "requiresTestHook"],
+      "setup": {
+        "action": "faultInject",
+        "component": "readyz",
+        "check": "backup",
+        "error": "backup_stale"
+      },
+      "request": {
+        "method": "GET",
+        "path": "/readyz"
+      },
+      "expect": {
+        "status": 503,
+        "ok": false,
+        "json": {
+          "code": "unavailable",
+          "message": "服务未就绪",
+          "checks": [
+            { "name": "db", "ok": true },
+            { "name": "schema", "ok": true },
+            { "name": "dataDir", "ok": true },
+            { "name": "disk", "ok": true },
+            { "name": "wal", "ok": true },
+            { "name": "backup", "ok": false },
+            { "name": "sse", "ok": true }
+          ]
+        },
+        "jsonKeys": {
+          "required": ["ok", "code", "message", "checks"],
+          "optional": ["details"]
+        },
+        "jsonAbsent": ["stack", "error", "path"]
+      },
+      "asserts": [
+        "json.ok == false",
+        "json.code == \"unavailable\"",
+        "json.checks.length == 7",
+        "json.checks[5].name == \"backup\"",
+        "json.checks[5].ok == false"
+      ],
+      "notes": "任一 check 失败 → 503 {ok:false, code:\"unavailable\", message:\"服务未就绪\", checks[]}，checks 全量返回（不只失败项）且顺序不变（草案 §10.1 / S5 §8.1）。requiresTestHook：用故障注入让 backup 检查失败；不可执行时按 status+code+checks[] 形状静态对拍。checks 为 /readyz 专用顶层扩展字段，通用客户端可忽略。"
+    }
+  ]
+}

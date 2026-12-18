@@ -1,0 +1,739 @@
+{
+  "kind": "pack",
+  "pack": "conversations/01-create-and-send",
+  "fixturesVersion": "4.4.1",
+  "protocol": 4,
+  "phase": "P1",
+  "given": ["seed/base"],
+  "precondition": {
+    "load": "seed/base.json",
+    "idSequences": "seed 已分配 acc0000000001..acc0000000003 / d1..d5 / a1..a2 / h1 / c1..c2 / m1..m7，因此新对象为 c3 / m8 起"
+  },
+  "description": "dm_agent 创建（created:true/false、可见性拒绝）→ app 发消息（完整 message + 幂等重放 duplicate:true）→ harness 以 agent 身份回复（sender 推导/去回显口径）→ 回复/提及校验 → 会话详情与列表摘要。",
+  "cases": [
+    {
+      "name": "create-dm-agent-created",
+      "tags": ["P1", "conversations"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "type": "dm_agent",
+          "agentId": "a2"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "created": true,
+          "conversation": {
+            "conversationId": "c3",
+            "type": "dm_agent",
+            "title": "备用助手",
+            "avatar": "",
+            "lastSeq": 0,
+            "lastMessage": null,
+            "unread": 0,
+            "readSeq": 0,
+            "members": [
+              {
+                "kind": "account",
+                "id": "acc0000000001",
+                "role": "member",
+                "displayName": "阿岚"
+              },
+              {
+                "kind": "agent",
+                "id": "a2",
+                "role": "member",
+                "displayName": "备用助手"
+              }
+            ]
+          }
+        }
+      },
+      "asserts": [
+        "json.conversation.createdAt >= $now-5000 && json.conversation.createdAt <= $now+5000",
+        "json.conversation.updatedAt == json.conversation.createdAt"
+      ],
+      "notes": "dm_agent 校验顺序：agent 存在 → 可见性门 → 非 owner 的 allowDm → 已有会话 created:false → 创建；created:true 与 created:false 均成功 200（草案 §10/§4.1，N2 #3）。"
+    },
+    {
+      "name": "create-dm-agent-idempotent",
+      "tags": ["P1", "conversations"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "type": "dm_agent",
+          "agentId": "a2"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "created": false,
+          "conversation": {
+            "conversationId": "c3",
+            "lastSeq": 0
+          }
+        }
+      },
+      "notes": "同一 (account, agentId) 唯一；重复创建不 bump rev、不产生 c4。"
+    },
+    {
+      "name": "create-dm-agent-agent-not-found",
+      "tags": ["P1", "conversations", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "type": "dm_agent",
+          "agentId": "a99"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "agent_not_found"
+        }
+      }
+    },
+    {
+      "name": "create-dm-agent-visibility-denied",
+      "tags": ["P1", "conversations", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        },
+        "json": {
+          "type": "dm_agent",
+          "agentId": "a2"
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "agent_visibility_denied"
+        }
+      },
+      "notes": "a2 visibility=private；acc0000000002 是 acc0000000001 好友也不可见（R2 可见性矩阵见草案 §7.3）。私有 agent 对非 owner 统一按不存在/不可见处理，不用 404 是为了与「可发现但被拒」区分；以 §1.5 为准。"
+    },
+    {
+      "name": "create-conversation-harness-role-403",
+      "tags": ["P1", "conversations", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_h1}"
+        },
+        "json": {
+          "type": "dm_agent",
+          "agentId": "a2"
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "forbidden_role"
+        }
+      },
+      "notes": "建会话仅 app token；harness 403 forbidden_role（A11 同族）。"
+    },
+    {
+      "name": "create-conversation-invalid-type",
+      "tags": ["P1", "conversations", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "type": "dm_bot"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_type"
+        }
+      }
+    },
+    {
+      "name": "send-app-first-message",
+      "tags": ["P1", "messages"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c3/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-0001",
+          "text": "你好，备用助手",
+          "attachments": [],
+          "mentions": []
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "duplicate": false,
+          "message": {
+            "messageId": "m8",
+            "conversationId": "c3",
+            "seq": 1,
+            "sender": {
+              "kind": "account",
+              "id": "acc0000000001",
+              "name": "阿岚"
+            },
+            "text": "你好，备用助手",
+            "attachments": [],
+            "mentions": []
+          }
+        }
+      },
+      "asserts": [
+        "json.message.at >= $now-5000 && json.message.at <= $now+5000",
+        "absent(json.message.replyTo)"
+      ],
+      "notes": "发送响应返回完整 Message；sender 由认证身份推导，不采信请求体；seq 从 1 开始。"
+    },
+    {
+      "name": "send-app-idempotent-replay",
+      "tags": ["P1", "messages", "idempotency"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c3/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-0001",
+          "text": "你好，备用助手",
+          "attachments": [],
+          "mentions": []
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "duplicate": true,
+          "message": {
+            "messageId": "m8",
+            "conversationId": "c3",
+            "seq": 1
+          }
+        }
+      },
+      "asserts": [
+        "json.message.at >= $now-60000 && json.message.at <= $now+5000"
+      ],
+      "notes": "幂等域 (principal=accountId, clientMsgId)；命中返回首次写入的同一 message + duplicate:true，不分配新 seq、不重复推送。"
+    },
+    {
+      "name": "send-replay-produced-no-new-message",
+      "tags": ["P1", "messages", "idempotency"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations/c3/messages?afterSeq=0&limit=50",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "conversationId": "c3",
+          "messages": [
+            {
+              "messageId": "m8",
+              "seq": 1
+            }
+          ],
+          "hasMore": false,
+          "headSeq": 1,
+          "tailSeq": 1,
+          "lastSeq": 1
+        }
+      },
+      "asserts": [
+        "json.messages.length == 1"
+      ]
+    },
+    {
+      "name": "send-idempotency-conflict",
+      "tags": ["P1", "messages", "idempotency", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c3/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-0001",
+          "text": "正文变了",
+          "attachments": [],
+          "mentions": []
+        }
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "idempotency_conflict"
+        }
+      },
+      "notes": "同 principal+clientMsgId 但体摘要不同 → 409；先权限后查重。"
+    },
+    {
+      "name": "send-harness-as-agent-reply",
+      "tags": ["P1", "messages", "harness"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c3/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_h1}"
+        },
+        "json": {
+          "clientMsgId": "cmid-h-0001",
+          "text": "收到，我来处理。",
+          "asAgentId": "a2"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "duplicate": false,
+          "message": {
+            "messageId": "m9",
+            "conversationId": "c3",
+            "seq": 2,
+            "sender": {
+              "kind": "agent",
+              "id": "a2",
+              "name": "备用助手"
+            },
+            "text": "收到，我来处理。"
+          }
+        }
+      },
+      "notes": "harness token + asAgentId：sender={kind:'agent'}；asAgentId 必须等于 token 绑定且已 attach 的 agent；id 相同时消息不入 harness 自身回显。"
+    },
+    {
+      "name": "send-app-with-as-agent-403",
+      "tags": ["P1", "messages", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c3/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-0003",
+          "text": "冒充 agent",
+          "asAgentId": "a2"
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "forbidden_role"
+        }
+      }
+    },
+    {
+      "name": "send-harness-as-nonmember-agent-403",
+      "tags": ["P1", "messages", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c3/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_h1}"
+        },
+        "json": {
+          "clientMsgId": "cmid-h-0002",
+          "text": "越权 agent",
+          "asAgentId": "a1"
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "not_member"
+        }
+      },
+      "notes": "a1 已 attach 到 h1 但不是 c3 成员 → 403 not_member（草案 §4.3 特例；普通账号非成员读写见 B13 的 404 口径）。"
+    },
+    {
+      "name": "send-missing-client-msg-id",
+      "tags": ["P1", "messages", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c3/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "text": "没有幂等键"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "missing_client_msg_id"
+        }
+      }
+    },
+    {
+      "name": "send-invalid-client-msg-id",
+      "tags": ["P1", "messages", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c3/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "bad id!",
+          "text": "格式非法"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_client_msg_id"
+        }
+      },
+      "notes": "clientMsgId：1–64 个 [A-Za-z0-9_-]，不透明、不解析。"
+    },
+    {
+      "name": "send-empty-message",
+      "tags": ["P1", "messages", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c3/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-0004",
+          "text": "",
+          "attachments": []
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "empty_message"
+        }
+      }
+    },
+    {
+      "name": "send-text-too-long",
+      "tags": ["P1", "messages", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c3/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-0005",
+          "text": "${longText4001}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "text_too_long"
+        }
+      },
+      "notes": "text 上限 4000 Unicode 码点（不是 UTF-16 单元）；${longText4001} 由 harness 提供 4001 个码点的字符串。"
+    },
+    {
+      "name": "send-to-nonexistent-conversation",
+      "tags": ["P1", "messages", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c99/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-0006",
+          "text": "不存在的会话"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "conversation_not_found"
+        }
+      }
+    },
+    {
+      "name": "send-by-nonmember-404",
+      "tags": ["P1", "messages", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c3/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        },
+        "json": {
+          "clientMsgId": "cmid-0007",
+          "text": "我不是成员"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "conversation_not_found"
+        }
+      },
+      "notes": "B13 已冻结（草案 v1.1 §1.6）：非成员读写一律 404 conversation_not_found；403 not_member 仅 harness asAgentId 场景。不泄漏会话存在性。"
+    },
+    {
+      "name": "send-with-reply-to",
+      "tags": ["P1", "messages"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c3/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-0008",
+          "text": "补充一下",
+          "attachments": [],
+          "mentions": [],
+          "replyTo": {
+            "messageId": "m8",
+            "seq": 1
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "duplicate": false,
+          "message": {
+            "messageId": "m10",
+            "conversationId": "c3",
+            "seq": 3,
+            "replyTo": {
+              "messageId": "m8",
+              "seq": 1
+            }
+          }
+        }
+      },
+      "notes": "replyTo 只存 messageId+seq，不存引文快照；被引用消息须同会话且存在。"
+    },
+    {
+      "name": "send-invalid-reply-cross-conversation",
+      "tags": ["P1", "messages", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c3/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-0009",
+          "text": "引用别的会话",
+          "replyTo": {
+            "messageId": "m1",
+            "seq": 1
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_reply"
+        }
+      },
+      "notes": "m1 属于 c1；不存在与非同会话不区分。"
+    },
+    {
+      "name": "send-mentions-in-dm-user-400",
+      "tags": ["P1", "messages", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c1/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-0010",
+          "text": "dm_user 不该有 mention",
+          "mentions": [
+            {
+              "kind": "account",
+              "id": "acc0000000002"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_mentions"
+        }
+      },
+      "notes": "dm_user 恒空（A3）；dm_agent/group 允许。"
+    },
+    {
+      "name": "send-mentions-in-dm-agent-allowed",
+      "tags": ["P1", "messages"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c3/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-0011",
+          "text": "唤醒一下",
+          "mentions": [
+            {
+              "kind": "agent",
+              "id": "a2",
+              "name": "客户端伪造昵称"
+            },
+            {
+              "kind": "account",
+              "id": "acc0000000001",
+              "name": "客户端伪造昵称"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "duplicate": false,
+          "message": {
+            "messageId": "m11",
+            "conversationId": "c3",
+            "seq": 4,
+            "mentions": [
+              {
+                "kind": "agent",
+                "id": "a2",
+                "name": "备用助手"
+              },
+              {
+                "kind": "account",
+                "id": "acc0000000001",
+                "name": "阿岚"
+              }
+            ]
+          }
+        }
+      },
+      "notes": "dm_agent 允许 mentions（唤醒 agent 用）；mentions[].name 是**发送时昵称快照**（账号取当前 nickname、agent 取当前 name），客户端提交的 name 一律被服务端覆盖，历史 @ 显示发送时昵称（账号系统 v0.3 §5）。"
+    },
+    {
+      "name": "conversation-detail-c3",
+      "tags": ["P1", "conversations"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations/c3",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "conversation": {
+            "conversationId": "c3",
+            "type": "dm_agent",
+            "title": "备用助手",
+            "lastSeq": 4,
+            "readSeq": 0,
+            "unread": 1,
+            "lastMessage": {
+              "messageId": "m11",
+              "seq": 4,
+              "sender": {
+                "kind": "account",
+                "id": "acc0000000001"
+              },
+              "attachmentCount": 0
+            }
+          }
+        }
+      },
+      "asserts": [
+        "json.conversation.lastMessage.preview == \"唤醒一下\""
+      ],
+      "notes": "unread=1：seq2 是 a2 消息（自己 agent 计入），其余为本人消息排除。"
+    },
+    {
+      "name": "conversation-list-acc0000000001",
+      "tags": ["P1", "conversations"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations?limit=50",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "nextCursor": null
+        }
+      },
+      "asserts": [
+        "json.conversations.length == 3",
+        "json.conversations[0].conversationId == \"c3\"",
+        "json.conversations[0].unread == 1",
+        "json.conversations[0].readSeq == 0"
+      ],
+      "notes": "排序 updatedAt 降序，同值 conversationId 升序；列表 = 结构(/sync) + 摘要(/conversations) + 增量(/stream)。"
+    }
+  ]
+}

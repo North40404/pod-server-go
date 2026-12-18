@@ -1,0 +1,455 @@
+{
+  "kind": "frames",
+  "pack": "sse/02-reconnect-since",
+  "fixturesVersion": "4.4.1",
+  "protocol": 4,
+  "phase": "P1",
+  "given": ["seed/base"],
+  "precondition": {
+    "load": "seed/base.json",
+    "cursors": "since 用的是 syncedSeq（已收水位），不是 readSeq；seed 消息 m1..m7 可直接用于补发断言"
+  },
+  "description": "重连补拉：since 列表（conversationId:seq,...，最多 100 项）、非法 since 的 400、非成员/不存在会话静默忽略、replayMax=500 截断与 afterSeq 续补、补发顺序 hello → message* → state{replay_complete} → 实时帧。",
+  "cases": [
+    {
+      "name": "reconnect-since-two-conversations",
+      "tags": ["P1", "sse", "reconnect"],
+      "request": {
+        "method": "GET",
+        "path": "/stream?since=c1:2,c2:3",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "frames": [
+        {
+          "kind": "hello",
+          "protocol": 4,
+          "role": "app",
+          "accountId": "acc0000000001",
+          "deviceId": "d1",
+          "rev": 100,
+          "serverTime": "$now",
+          "replaying": true,
+          "replayMax": 500
+        },
+        {
+          "kind": "message",
+          "conversationId": "c1",
+          "message": {
+            "messageId": "m3",
+            "conversationId": "c1",
+            "seq": 3,
+            "sender": {
+              "kind": "account",
+              "id": "acc0000000001",
+              "name": "阿岚"
+            },
+            "text": "明天见",
+            "at": "$now-3400000",
+            "attachments": [],
+            "mentions": []
+          }
+        },
+        {
+          "kind": "message",
+          "conversationId": "c2",
+          "message": {
+            "messageId": "m7",
+            "conversationId": "c2",
+            "seq": 4,
+            "sender": {
+              "kind": "agent",
+              "id": "a1",
+              "name": "小助"
+            },
+            "text": "不客气，已处理完成。",
+            "at": "$now-2700000",
+            "attachments": [],
+            "mentions": []
+          }
+        },
+        {
+          "kind": "state",
+          "rev": 100,
+          "reason": "replay_complete"
+        }
+      ],
+      "notes": "since 每项 = 本地已收最大 seq，取 seq 严格更大者；补发按 seq 升序，不同会话之间不保证相对顺序；补发不计未读。"
+    },
+    {
+      "name": "reconnect-since-caught-up",
+      "tags": ["P1", "sse", "reconnect"],
+      "request": {
+        "method": "GET",
+        "path": "/stream?since=c1:3,c2:4",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "frames": [
+        {
+          "kind": "hello",
+          "protocol": 4,
+          "role": "app",
+          "accountId": "acc0000000001",
+          "deviceId": "d1",
+          "rev": 100,
+          "serverTime": "$now",
+          "replaying": true,
+          "replayMax": 500
+        },
+        {
+          "kind": "state",
+          "rev": 100,
+          "reason": "replay_complete"
+        }
+      ],
+      "notes": "since 非空即 replaying=true；即使无帧可补也要发 replay_complete 结束「同步中」。"
+    },
+    {
+      "name": "reconnect-without-since",
+      "tags": ["P1", "sse", "reconnect"],
+      "request": {
+        "method": "GET",
+        "path": "/stream",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "frames": [
+        {
+          "kind": "hello",
+          "protocol": 4,
+          "role": "app",
+          "accountId": "acc0000000001",
+          "deviceId": "d1",
+          "rev": 100,
+          "serverTime": "$now",
+          "replaying": false,
+          "replayMax": 500
+        }
+      ],
+      "expect": {
+        "forbiddenKinds": ["state"]
+      },
+      "notes": "缺省 since 不补发，也不发 replay_complete。"
+    },
+    {
+      "name": "reconnect-since-invalid-no-colon",
+      "tags": ["P1", "sse", "reconnect", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/stream?since=c1",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_since"
+        }
+      },
+      "notes": "格式非法整请求拒绝（建立长连接前用 HTTP 错误码，不发 closed）。"
+    },
+    {
+      "name": "reconnect-since-invalid-bad-seq",
+      "tags": ["P1", "sse", "reconnect", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/stream?since=c1:abc",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_since"
+        }
+      }
+    },
+    {
+      "name": "reconnect-since-invalid-negative-seq",
+      "tags": ["P1", "sse", "reconnect", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/stream?since=c1:-1",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_since"
+        }
+      }
+    },
+    {
+      "name": "reconnect-since-invalid-trailing-comma",
+      "tags": ["P1", "sse", "reconnect", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/stream?since=c1:2,",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_since"
+        }
+      },
+      "notes": "since 末项为空（尾逗号）即格式非法 → 整请求 400 invalid_since（草案 §5.6，N2 #10）。"
+    },
+    {
+      "name": "reconnect-since-too-many-items",
+      "tags": ["P1", "sse", "reconnect", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/stream?since=${sinceTooManyItems}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_since"
+        }
+      },
+      "notes": "上限来自草案 §5.6（最多 100 项）；超过 100 项整请求 400 invalid_since（N2 #11）。${sinceTooManyItems}=101 个 c{n}:0 项（n=1..101）。"
+    },
+    {
+      "name": "reconnect-since-nonmember-item-ignored",
+      "tags": ["P1", "sse", "reconnect"],
+      "request": {
+        "method": "GET",
+        "path": "/stream?since=c1:2,c2:2",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        }
+      },
+      "frames": [
+        {
+          "kind": "hello",
+          "protocol": 4,
+          "role": "app",
+          "accountId": "acc0000000002",
+          "deviceId": "d4",
+          "rev": 100,
+          "serverTime": "$now",
+          "replaying": true,
+          "replayMax": 500
+        },
+        {
+          "kind": "message",
+          "conversationId": "c1",
+          "message": {
+            "messageId": "m3",
+            "conversationId": "c1",
+            "seq": 3
+          }
+        },
+        {
+          "kind": "state",
+          "rev": 100,
+          "reason": "replay_complete"
+        }
+      ],
+      "notes": "acc0000000002 不是 c2 成员 → c2 该项静默忽略（不泄漏存在性）；c1 项正常补发。"
+    },
+    {
+      "name": "reconnect-since-nonexistent-item-ignored",
+      "tags": ["P1", "sse", "reconnect"],
+      "request": {
+        "method": "GET",
+        "path": "/stream?since=c99:5",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "frames": [
+        {
+          "kind": "hello",
+          "protocol": 4,
+          "role": "app",
+          "accountId": "acc0000000001",
+          "deviceId": "d1",
+          "rev": 100,
+          "serverTime": "$now",
+          "replaying": true,
+          "replayMax": 500
+        },
+        {
+          "kind": "state",
+          "rev": 100,
+          "reason": "replay_complete"
+        }
+      ],
+      "notes": "会话不存在与非成员同样静默忽略该项。"
+    },
+    {
+      "name": "reconnect-replay-truncation",
+      "tags": ["P1", "sse", "reconnect", "harness-setup"],
+      "setup": {
+        "syntheticMessages": {
+          "conversationId": "c1",
+          "fromSeq": 1,
+          "count": 600,
+          "sender": "acc0000000002",
+          "textTemplate": "synthetic-{seq}"
+        }
+      },
+      "request": {
+        "method": "GET",
+        "path": "/stream?since=c1:0",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "frames": [
+        {
+          "kind": "hello",
+          "protocol": 4,
+          "role": "app",
+          "accountId": "acc0000000001",
+          "deviceId": "d1",
+          "rev": 100,
+          "serverTime": "$now",
+          "replaying": true,
+          "replayMax": 500
+        },
+        {
+          "kind": "message",
+          "conversationId": "c1",
+          "count": 500,
+          "firstSeq": 101,
+          "lastSeq": 600
+        },
+        {
+          "kind": "state",
+          "rev": 100,
+          "reason": "replay_complete"
+        }
+      ],
+      "notes": "setup 由 harness 合成：清空/覆盖 c1 消息为 seq 1..600（服务端不可见此字段）。补发上限每会话 500 条，超出只补最近 500 条（seq 101..600），更早的由客户端 afterSeq 续补。"
+    },
+    {
+      "name": "reconnect-truncation-continue-with-afterSeq",
+      "tags": ["P1", "sse", "reconnect", "harness-setup"],
+      "dependsOn": [
+        "reconnect-replay-truncation"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/conversations/c1/messages?afterSeq=100&limit=50",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true
+      },
+      "asserts": [
+        "json.messages.length == 50",
+        "json.messages[0].seq == 101",
+        "json.messages[49].seq == 150",
+        "json.hasMore == true",
+        "json.lastSeq == 600"
+      ],
+      "notes": "复用上一 case 的 synthetic 状态（600 条）；客户端用 afterSeq 从 replayMax 断点续补。"
+    },
+    {
+      "name": "reconnect-harness-since-caught-up",
+      "tags": ["P1", "sse", "reconnect", "harness"],
+      "request": {
+        "method": "GET",
+        "path": "/stream?since=c2:4",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_h1}"
+        }
+      },
+      "frames": [
+        {
+          "kind": "hello",
+          "protocol": 4,
+          "role": "harness",
+          "accountId": "acc0000000001",
+          "deviceId": "d3",
+          "harnessId": "h1",
+          "rev": 100,
+          "serverTime": "$now",
+          "replaying": true,
+          "replayMax": 500,
+          "agents": [
+            {
+              "agentId": "a1"
+            },
+            {
+              "agentId": "a2"
+            }
+          ],
+          "heartbeatIntervalSec": 30,
+          "offlineAfterSec": 90
+        },
+        {
+          "kind": "state",
+          "rev": 100,
+          "reason": "replay_complete"
+        }
+      ],
+      "notes": "harness 的 since 用各会话 lastInjectedSeq（syncedSeq），不是 readSeq；已追平则只补发 hello + replay_complete。"
+    },
+    {
+      "name": "reconnect-harness-since-own-echo-filter",
+      "tags": ["P1", "sse", "reconnect", "harness"],
+      "request": {
+        "method": "GET",
+        "path": "/stream?since=c2:3",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_h1}"
+        }
+      },
+      "frames": [
+        {
+          "kind": "hello",
+          "protocol": 4,
+          "role": "harness",
+          "accountId": "acc0000000001",
+          "deviceId": "d3",
+          "harnessId": "h1",
+          "rev": 100,
+          "serverTime": "$now",
+          "replaying": true,
+          "replayMax": 500,
+          "agents": [
+            {
+              "agentId": "a1"
+            },
+            {
+              "agentId": "a2"
+            }
+          ],
+          "heartbeatIntervalSec": 30,
+          "offlineAfterSec": 90
+        },
+        {
+          "kind": "state",
+          "rev": 100,
+          "reason": "replay_complete"
+        }
+      ],
+      "notes": "补发与实时投递同一过滤规则（草案 §5.4/§5.6，N2 #12）：c2:3 之后唯一一条 m7 由本 harness 承载的 a1 发出，不补发；只回 hello + state{replay_complete}。"
+    }
+  ]
+}

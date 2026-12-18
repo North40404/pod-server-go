@@ -1,0 +1,577 @@
+{
+  "kind": "pack",
+  "pack": "social/01-friend-request",
+  "fixturesVersion": "4.4.1",
+  "protocol": 4,
+  "phase": "R2",
+  "given": ["seed/base"],
+  "precondition": {
+    "load": "seed/base.json",
+    "note": "acc0000000001↔acc0000000002 已是好友；acc0000000003 与 acc0000000001 非好友（friendRequest 序号从 fr1 开始）。本 pack 为 R2 预留：P1 阶段可整体跳过，不阻塞 P1 退出。"
+  },
+  "description": "好友申请 → 同意 → 列表/关系视图 → （同意后显式建 dm_user）→ 删除好友后 DM 只读；含多设备 friend 帧、重复申请/非参与者/终态等错误路径。所有断言以草案 §3 + 02 分册为准。",
+  "cases": [
+    {
+      "name": "friend-request-create",
+      "tags": ["R2", "social"],
+      "request": {
+        "method": "POST",
+        "path": "/friends/requests",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000003}"
+        },
+        "json": {
+          "targetAccountId": "acc0000000001",
+          "message": "在群里看到你"
+        }
+      },
+      "capture": {
+        "requestId": "json.request.requestId"
+      },
+      "expect": {
+        "status": 201,
+        "ok": true,
+        "json": {
+          "request": {
+            "requestId": "fr1",
+            "direction": "outgoing",
+            "from": {
+              "accountId": "acc0000000003",
+              "nickname": "阿澈",
+              "avatar": ""
+            },
+            "to": {
+              "accountId": "acc0000000001",
+              "nickname": "",
+              "avatar": ""
+            },
+            "state": "pending",
+            "message": "在群里看到你",
+            "createdAt": "$now"
+          }
+        }
+      },
+      "asserts": [
+        "absent(json.request.respondedAt)"
+      ],
+      "notes": "申请成功固定 201；成为好友前对方资料只暴露 accountId（昵称为空串）。"
+    },
+    {
+      "name": "sse-friend-request-to-acc0000000001",
+      "tags": ["R2", "social", "sse"],
+      "sseListen": {
+        "token": "${token_acc0000000001}",
+        "openBefore": "friend-request-create",
+        "timeoutMs": 2000
+      },
+      "expect": {
+        "sse": [
+          {
+            "kind": "friend",
+            "sub": "request",
+            "request": {
+              "requestId": "fr1",
+              "direction": "incoming",
+              "from": {
+                "accountId": "acc0000000003",
+                "nickname": ""
+              },
+              "state": "pending"
+            }
+          }
+        ]
+      },
+      "notes": "friend 帧只推 app 连接；被申请方方向为 incoming。"
+    },
+    {
+      "name": "sse-friend-request-to-acc0000000003-other-device",
+      "tags": ["R2", "social", "sse"],
+      "sseListen": {
+        "token": "${token_acc0000000003}",
+        "openBefore": "friend-request-create",
+        "timeoutMs": 2000
+      },
+      "expect": {
+        "sse": [
+          {
+            "kind": "friend",
+            "sub": "request",
+            "request": {
+              "requestId": "fr1",
+              "direction": "outgoing",
+              "from": {
+                "accountId": "acc0000000003",
+                "nickname": "阿澈"
+              },
+              "to": {
+                "accountId": "acc0000000001",
+                "nickname": ""
+              },
+              "state": "pending"
+            }
+          }
+        ]
+      },
+      "notes": "发起方自己的其它设备也收到（按 requestId 幂等去重）。"
+    },
+    {
+      "name": "friend-request-duplicate",
+      "tags": ["R2", "social", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/friends/requests",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000003}"
+        },
+        "json": {
+          "targetAccountId": "acc0000000001"
+        }
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "friend_request_exists"
+        },
+        "details": {
+          "requestId": "fr1",
+          "direction": "outgoing"
+        }
+      },
+      "notes": "pending 期间重复申请不新增记录、不消耗配额；details.requestId/direction 入白名单（草案 §1.2，N2 #8）。"
+    },
+    {
+      "name": "friend-requests-incoming-list",
+      "tags": ["R2", "social"],
+      "request": {
+        "method": "GET",
+        "path": "/friends/requests?direction=incoming",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "requests": [
+            {
+              "requestId": "fr1",
+              "direction": "incoming",
+              "from": {
+                "accountId": "acc0000000003",
+                "nickname": ""
+              },
+              "to": {
+                "accountId": "acc0000000001",
+                "nickname": "阿岚"
+              },
+              "state": "pending",
+              "message": "在群里看到你",
+              "createdAt": "$now"
+            }
+          ],
+          "nextCursor": null
+        }
+      },
+      "asserts": [
+        "json.requests.length == 1"
+      ],
+      "notes": "direction 缺省 incoming；列表只返回 pending；排序 createdAt desc, requestId asc。"
+    },
+    {
+      "name": "friend-requests-outgoing-list",
+      "tags": ["R2", "social"],
+      "request": {
+        "method": "GET",
+        "path": "/friends/requests?direction=outgoing",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000003}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "requests": [
+            {
+              "requestId": "fr1",
+              "direction": "outgoing",
+              "state": "pending"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "friend-requests-invalid-direction",
+      "tags": ["R2", "social", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/friends/requests?direction=bogus",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_direction"
+        }
+      }
+    },
+    {
+      "name": "friend-accept-nonparticipant",
+      "tags": ["R2", "social", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/friends/requests/fr1/accept",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "request_not_found"
+        }
+      },
+      "notes": "非参与者不区分「不存在」与「不是你的」。"
+    },
+    {
+      "name": "friend-accept",
+      "tags": ["R2", "social"],
+      "request": {
+        "method": "POST",
+        "path": "/friends/requests/fr1/accept",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "request": {
+            "requestId": "fr1",
+            "state": "accepted",
+            "respondedAt": "$now"
+          },
+          "friend": {
+            "account": {
+              "accountId": "acc0000000003",
+              "nickname": "阿澈",
+              "avatar": ""
+            },
+            "since": "$now"
+          }
+        }
+      },
+      "notes": "同意不自动建 dm_user 会话；成为好友后昵称可见；friend.online 仅在对方 presenceVisibility=friends 时出现。"
+    },
+    {
+      "name": "sse-friend-accepted",
+      "tags": ["R2", "social", "sse"],
+      "sseListen": {
+        "token": "${token_acc0000000003}",
+        "openBefore": "friend-accept",
+        "timeoutMs": 2000
+      },
+      "expect": {
+        "sse": [
+          {
+            "kind": "friend",
+            "sub": "accepted",
+            "request": {
+              "requestId": "fr1",
+              "state": "accepted"
+            }
+          }
+        ]
+      },
+      "notes": "双方都收 friend{accepted}；发起方无此时间窗内其它帧则本 case 通过。"
+    },
+    {
+      "name": "friend-accept-again-terminal",
+      "tags": ["R2", "social", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/friends/requests/fr1/accept",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "request_not_pending"
+        },
+        "details": {
+          "state": "accepted"
+        }
+      },
+      "notes": "终态再调返回当前 state；details.state 入白名单（草案 §1.2，N2 #9）。"
+    },
+    {
+      "name": "friends-list-acc0000000003",
+      "tags": ["R2", "social"],
+      "request": {
+        "method": "GET",
+        "path": "/friends?limit=50",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000003}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "friends": [
+            {
+              "account": {
+                "accountId": "acc0000000001",
+                "nickname": "阿岚",
+                "avatar": ""
+              },
+              "since": "$now"
+            }
+          ],
+          "nextCursor": null
+        }
+      },
+      "asserts": [
+        "json.friends.length == 1",
+        "absent(json.friends[0].online)"
+      ],
+      "notes": "presenceVisibility 默认 nobody → 不出现 online 字段（不是 false）。"
+    },
+    {
+      "name": "friends-list-acc0000000001-sorted",
+      "tags": ["R2", "social"],
+      "request": {
+        "method": "GET",
+        "path": "/friends?limit=50",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true
+      },
+      "asserts": [
+        "json.friends.length == 2",
+        "json.friends[0].account.accountId == \"acc0000000003\"",
+        "json.friends[1].account.accountId == \"acc0000000002\"",
+        "json.friends[1].since == $now-604800000"
+      ],
+      "notes": "排序 since desc, accountId asc；acc0000000002 是 seed 里的既有好友。"
+    },
+    {
+      "name": "relations-acc0000000003-friend",
+      "tags": ["R2", "social"],
+      "request": {
+        "method": "GET",
+        "path": "/relations/acc0000000003",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "accountId": "acc0000000003",
+          "relation": "friend",
+          "since": "$now"
+        }
+      }
+    },
+    {
+      "name": "relations-acc0000000002-friend",
+      "tags": ["R2", "social"],
+      "request": {
+        "method": "GET",
+        "path": "/relations/acc0000000002",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "accountId": "acc0000000002",
+          "relation": "friend",
+          "since": "$now-604800000"
+        }
+      }
+    },
+    {
+      "name": "friend-request-after-accepted",
+      "tags": ["R2", "social", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/friends/requests",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000003}"
+        },
+        "json": {
+          "targetAccountId": "acc0000000001"
+        }
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "already_friends"
+        }
+      }
+    },
+    {
+      "name": "dm-user-create-after-accept",
+      "tags": ["R2", "social", "conversations"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000003}"
+        },
+        "json": {
+          "type": "dm_user",
+          "peerAccountId": "acc0000000001"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "created": true,
+          "conversation": {
+            "conversationId": "c3",
+            "type": "dm_user",
+            "title": "阿岚",
+            "members": [
+              {
+                "kind": "account",
+                "id": "acc0000000003",
+                "displayName": "阿澈"
+              },
+              {
+                "kind": "account",
+                "id": "acc0000000001",
+                "displayName": "阿岚"
+              }
+            ],
+            "lastSeq": 0,
+            "lastMessage": null
+          }
+        }
+      },
+      "notes": "好友关系是 dm_user 准入前提；接受好友本身不建会话（本条显式创建）。c3 由 seed 序号（conversation=2）推出。"
+    },
+    {
+      "name": "friend-remove",
+      "tags": ["R2", "social"],
+      "request": {
+        "method": "DELETE",
+        "path": "/friends/acc0000000003",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "accountId": "acc0000000003",
+          "removedAt": "$now"
+        }
+      }
+    },
+    {
+      "name": "sse-friend-removed",
+      "tags": ["R2", "social", "sse"],
+      "sseListen": {
+        "token": "${token_acc0000000003}",
+        "openBefore": "friend-remove",
+        "timeoutMs": 2000
+      },
+      "expect": {
+        "sse": [
+          {
+            "kind": "friend",
+            "sub": "removed",
+            "accountId": "acc0000000001"
+          }
+        ]
+      },
+      "notes": "删好友双方收 removed（不带原因）。"
+    },
+    {
+      "name": "friends-list-after-remove",
+      "tags": ["R2", "social"],
+      "request": {
+        "method": "GET",
+        "path": "/friends?limit=50",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true
+      },
+      "asserts": [
+        "json.friends.length == 1",
+        "json.friends[0].account.accountId == \"acc0000000002\""
+      ]
+    },
+    {
+      "name": "dm-send-after-friend-removed-read-only",
+      "tags": ["R2", "social", "messages", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c3/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000003}"
+        },
+        "json": {
+          "clientMsgId": "cmid-social-1",
+          "text": "还在吗"
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "conversation_read_only"
+        }
+      },
+      "notes": "好友删除/拉黑后既有 dm_user 不可写（A1），历史保留。"
+    },
+    {
+      "name": "relations-acc0000000003-after-remove",
+      "tags": ["R2", "social"],
+      "request": {
+        "method": "GET",
+        "path": "/relations/acc0000000003",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "accountId": "acc0000000003",
+          "relation": "none"
+        }
+      },
+      "notes": "删除后关系为 none；「不存在/被拉黑/关闭申请」同样返回 none，不可区分。"
+    }
+  ]
+}

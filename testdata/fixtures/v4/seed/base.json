@@ -1,0 +1,468 @@
+{
+  "kind": "seed",
+  "pack": "seed/base",
+  "fixturesVersion": "4.4.1",
+  "protocol": 4,
+  "phase": "P1",
+  "description": "P1 最小种子（fixtures 4.4.0 / 登录与设备信任 v0.4）：账号 acc0000000001/acc0000000002/acc0000000003（13 字符固定测试 ID，无 username，带 recovery_pubkey）、设备 d1..d5（带 16 位 fingerprint 与 device_roles；d1/d2 同时持 app+harness 角色、d3 为 harness）、好友 acc0000000001-acc0000000002、agent a1/a2、harness h1、会话 c1(dm_user) 与 c2(dm_agent)、7 条消息与每设备读游标。v0.4 已删除 recovery_hash/配对码：账号只有恢复公钥，设备只有角色行。所有 ID 固定，时间用 $now 占位；tokens/pubkey 均为公开测试值，禁止用于真实部署。",
+  "loadInto": "fresh-db",
+  "now": "$now",
+  "rev": 100,
+  "idSequences": {
+    "device": 5,
+    "agent": 2,
+    "harness": 1,
+    "conversation": 2,
+    "message": 7,
+    "friendRequest": 0,
+    "invite": 0
+  },
+  "accounts": [
+    {
+      "accountId": "acc0000000001",
+      "nickname": "阿岚",
+      "avatar": "",
+      "createdAt": "$now-2592000000",
+      "recoveryPubkey": "JnjAsAFZfVs1OegbxtQvMuaZxf66HN5XvQuVeDw0Fq4"
+    },
+    {
+      "accountId": "acc0000000002",
+      "nickname": "小满",
+      "avatar": "",
+      "createdAt": "$now-2500000000",
+      "recoveryPubkey": "p08JSH_innsEMCfrY2_3bf8fg3qbq6QAnRKDC7323VE"
+    },
+    {
+      "accountId": "acc0000000003",
+      "nickname": "阿澈",
+      "avatar": "",
+      "createdAt": "$now-2400000000",
+      "recoveryPubkey": "qPjFugGd0XbPRK50KS53azrwlxUCT8Ve9iVdD20Amgk"
+    }
+  ],
+  "devices": [
+    {
+      "deviceId": "d1",
+      "accountId": "acc0000000001",
+      "pubkey": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+      "pubkeyAlg": "ed25519",
+      "name": "Windows 台式机",
+      "platform": "windows",
+      "createdAt": "$now-2592000000",
+      "lastSeenAt": "$now-60000",
+      "revokedAt": null,
+      "fingerprint": "21fe31dfa154a261",
+      "roles": [
+        "app",
+        "harness"
+      ]
+    },
+    {
+      "deviceId": "d2",
+      "accountId": "acc0000000001",
+      "pubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+      "pubkeyAlg": "ed25519",
+      "name": "Android 手机",
+      "platform": "android",
+      "createdAt": "$now-1200000000",
+      "lastSeenAt": "$now-120000",
+      "revokedAt": null,
+      "fingerprint": "39f713d0a644253f",
+      "roles": [
+        "app",
+        "harness"
+      ]
+    },
+    {
+      "deviceId": "d3",
+      "accountId": "acc0000000001",
+      "pubkey": "_FHNjmIYoaONpH7QAjDwWAgW7RO6MwOsXeuRFUiQgCU",
+      "pubkeyAlg": "ed25519",
+      "name": "DSH 桥接设备",
+      "platform": "windows",
+      "createdAt": "$now-1000000000",
+      "lastSeenAt": "$now-30000",
+      "revokedAt": null,
+      "fingerprint": "dac073e0123bdea5",
+      "roles": [
+        "harness"
+      ]
+    },
+    {
+      "deviceId": "d4",
+      "accountId": "acc0000000002",
+      "pubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+      "pubkeyAlg": "ed25519",
+      "name": "小满的手机",
+      "platform": "android",
+      "createdAt": "$now-2400000000",
+      "lastSeenAt": "$now-180000",
+      "revokedAt": null,
+      "fingerprint": "39f713d0a644253f",
+      "roles": [
+        "app"
+      ]
+    },
+    {
+      "deviceId": "d5",
+      "accountId": "acc0000000003",
+      "pubkey": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+      "pubkeyAlg": "ed25519",
+      "name": "阿澈的电脑",
+      "platform": "windows",
+      "createdAt": "$now-2300000000",
+      "lastSeenAt": "$now-240000",
+      "revokedAt": null,
+      "fingerprint": "21fe31dfa154a261",
+      "roles": [
+        "app"
+      ]
+    }
+  ],
+  "tokenAliases": {
+    "token_acc0000000001": "ZBTVuSIAwSfEZ6RUQgdI_odQvofQeeSKfg4_5rjBqJo",
+    "token_acc0000000001_d2": "moThBs6WDCMO22kenFM_2T5knKGFi-u25GKD9n9ArxE",
+    "token_acc0000000001_h1": "EvhWM508P9C-rHetDhZHuxyciQJxfuqQtFRhU0PrNKU",
+    "token_acc0000000002": "TtXX9GuRRQzz9QAW95gOX7e0yYm-QD_I3MsdClxlvWA",
+    "token_acc0000000003": "gWGTigRTh0wyRX7sPtfjI8u-NlnsCrKYHLDAITQ03rY"
+  },
+  "tokens": [
+    {
+      "accountId": "acc0000000001",
+      "deviceId": "d1",
+      "role": "app",
+      "token": "ZBTVuSIAwSfEZ6RUQgdI_odQvofQeeSKfg4_5rjBqJo"
+    },
+    {
+      "accountId": "acc0000000001",
+      "deviceId": "d2",
+      "role": "app",
+      "token": "moThBs6WDCMO22kenFM_2T5knKGFi-u25GKD9n9ArxE"
+    },
+    {
+      "accountId": "acc0000000001",
+      "deviceId": "d3",
+      "role": "harness",
+      "token": "EvhWM508P9C-rHetDhZHuxyciQJxfuqQtFRhU0PrNKU"
+    },
+    {
+      "accountId": "acc0000000002",
+      "deviceId": "d4",
+      "role": "app",
+      "token": "TtXX9GuRRQzz9QAW95gOX7e0yYm-QD_I3MsdClxlvWA"
+    },
+    {
+      "accountId": "acc0000000003",
+      "deviceId": "d5",
+      "role": "app",
+      "token": "gWGTigRTh0wyRX7sPtfjI8u-NlnsCrKYHLDAITQ03rY"
+    }
+  ],
+  "friendships": [
+    {
+      "aAccount": "acc0000000001",
+      "bAccount": "acc0000000002",
+      "status": "accepted",
+      "blockedBy": null,
+      "createdAt": "$now-604800000"
+    }
+  ],
+  "friendRequests": [],
+  "blocked": [],
+  "socialPrivacy": [
+    {
+      "accountId": "acc0000000001",
+      "friendRequestPolicy": "exact_id",
+      "presenceVisibility": "nobody"
+    },
+    {
+      "accountId": "acc0000000002",
+      "friendRequestPolicy": "exact_id",
+      "presenceVisibility": "nobody"
+    },
+    {
+      "accountId": "acc0000000003",
+      "friendRequestPolicy": "exact_id",
+      "presenceVisibility": "nobody"
+    }
+  ],
+  "harnesses": [
+    {
+      "harnessId": "h1",
+      "accountId": "acc0000000001",
+      "deviceId": "d3",
+      "type": "dsh",
+      "name": "家里的 DSH",
+      "version": "0.4.2",
+      "online": true,
+      "capabilities": {
+        "markdown": true,
+        "images": true,
+        "voice": false,
+        "files": true,
+        "maxConcurrentTurns": 2,
+        "maxTextChars": 4000
+      },
+      "createdAt": "$now-1000000000",
+      "lastSeenAt": "$now-30000"
+    }
+  ],
+  "agents": [
+    {
+      "agentId": "a1",
+      "ownerAccountId": "acc0000000001",
+      "name": "小助",
+      "avatar": "",
+      "visibility": "private",
+      "online": true,
+      "attachment": {
+        "harnessId": "h1",
+        "status": "attached",
+        "attachedAt": "$now-900000000"
+      },
+      "createdAt": "$now-1000000000",
+      "deletedAt": null
+    },
+    {
+      "agentId": "a2",
+      "ownerAccountId": "acc0000000001",
+      "name": "备用助手",
+      "avatar": "",
+      "visibility": "private",
+      "online": true,
+      "attachment": {
+        "harnessId": "h1",
+        "status": "attached",
+        "attachedAt": "$now-700000000"
+      },
+      "createdAt": "$now-800000000",
+      "deletedAt": null
+    }
+  ],
+  "agentGrants": [],
+  "conversations": [
+    {
+      "conversationId": "c1",
+      "type": "dm_user",
+      "title": "小满",
+      "avatar": "",
+      "createdAt": "$now-172800000",
+      "updatedAt": "$now-3400000",
+      "lastSeq": 3,
+      "members": [
+        {
+          "kind": "account",
+          "id": "acc0000000001",
+          "role": "member",
+          "displayName": "阿岚",
+          "avatar": "",
+          "joinedAt": "$now-172800000"
+        },
+        {
+          "kind": "account",
+          "id": "acc0000000002",
+          "role": "member",
+          "displayName": "小满",
+          "avatar": "",
+          "joinedAt": "$now-172800000"
+        }
+      ]
+    },
+    {
+      "conversationId": "c2",
+      "type": "dm_agent",
+      "title": "小助",
+      "avatar": "",
+      "createdAt": "$now-86400000",
+      "updatedAt": "$now-2700000",
+      "lastSeq": 4,
+      "members": [
+        {
+          "kind": "account",
+          "id": "acc0000000001",
+          "role": "member",
+          "displayName": "阿岚",
+          "avatar": "",
+          "joinedAt": "$now-86400000"
+        },
+        {
+          "kind": "agent",
+          "id": "a1",
+          "role": "member",
+          "displayName": "小助",
+          "avatar": "",
+          "joinedAt": "$now-86400000"
+        }
+      ]
+    }
+  ],
+  "messages": [
+    {
+      "messageId": "m1",
+      "conversationId": "c1",
+      "seq": 1,
+      "sender": {
+        "kind": "account",
+        "id": "acc0000000001",
+        "name": "阿岚"
+      },
+      "text": "晚上好",
+      "at": "$now-3600000",
+      "attachments": [],
+      "mentions": []
+    },
+    {
+      "messageId": "m2",
+      "conversationId": "c1",
+      "seq": 2,
+      "sender": {
+        "kind": "account",
+        "id": "acc0000000002",
+        "name": "小满"
+      },
+      "text": "刚到家",
+      "at": "$now-3500000",
+      "attachments": [],
+      "mentions": []
+    },
+    {
+      "messageId": "m3",
+      "conversationId": "c1",
+      "seq": 3,
+      "sender": {
+        "kind": "account",
+        "id": "acc0000000001",
+        "name": "阿岚"
+      },
+      "text": "明天见",
+      "at": "$now-3400000",
+      "attachments": [],
+      "mentions": []
+    },
+    {
+      "messageId": "m4",
+      "conversationId": "c2",
+      "seq": 1,
+      "sender": {
+        "kind": "account",
+        "id": "acc0000000001",
+        "name": "阿岚"
+      },
+      "text": "帮我看看这条消息",
+      "at": "$now-3000000",
+      "attachments": [],
+      "mentions": []
+    },
+    {
+      "messageId": "m5",
+      "conversationId": "c2",
+      "seq": 2,
+      "sender": {
+        "kind": "agent",
+        "id": "a1",
+        "name": "小助"
+      },
+      "text": "收到，我来处理。",
+      "at": "$now-2900000",
+      "attachments": [],
+      "mentions": []
+    },
+    {
+      "messageId": "m6",
+      "conversationId": "c2",
+      "seq": 3,
+      "sender": {
+        "kind": "account",
+        "id": "acc0000000001",
+        "name": "阿岚"
+      },
+      "text": "谢谢",
+      "at": "$now-2800000",
+      "attachments": [],
+      "mentions": []
+    },
+    {
+      "messageId": "m7",
+      "conversationId": "c2",
+      "seq": 4,
+      "sender": {
+        "kind": "agent",
+        "id": "a1",
+        "name": "小助"
+      },
+      "text": "不客气，已处理完成。",
+      "at": "$now-2700000",
+      "attachments": [],
+      "mentions": []
+    }
+  ],
+  "cursors": [
+    {
+      "accountId": "acc0000000001",
+      "deviceId": "d1",
+      "conversationId": "c1",
+      "readSeq": 1
+    },
+    {
+      "accountId": "acc0000000001",
+      "deviceId": "d1",
+      "conversationId": "c2",
+      "readSeq": 2
+    },
+    {
+      "accountId": "acc0000000001",
+      "deviceId": "d2",
+      "conversationId": "c1",
+      "readSeq": 3
+    },
+    {
+      "accountId": "acc0000000001",
+      "deviceId": "d2",
+      "conversationId": "c2",
+      "readSeq": 4
+    },
+    {
+      "accountId": "acc0000000002",
+      "deviceId": "d4",
+      "conversationId": "c1",
+      "readSeq": 2
+    }
+  ],
+  "unreadDerived": [
+    {
+      "accountId": "acc0000000001",
+      "deviceId": "d1",
+      "conversationId": "c1",
+      "readSeq": 1,
+      "lastSeq": 3,
+      "unread": 1,
+      "note": "seq2 是 acc0000000002 消息计入；seq3 是本人消息排除"
+    },
+    {
+      "accountId": "acc0000000001",
+      "deviceId": "d1",
+      "conversationId": "c2",
+      "readSeq": 2,
+      "lastSeq": 4,
+      "unread": 1,
+      "note": "seq3 本人消息排除，seq4 自己 agent 消息计入"
+    },
+    {
+      "accountId": "acc0000000001",
+      "deviceId": "d2",
+      "conversationId": "c2",
+      "readSeq": 4,
+      "lastSeq": 4,
+      "unread": 0
+    },
+    {
+      "accountId": "acc0000000002",
+      "deviceId": "d4",
+      "conversationId": "c1",
+      "readSeq": 2,
+      "lastSeq": 3,
+      "unread": 1
+    }
+  ],
+  "recoveryNote": "账号 recovery_pubkey 为客户端恢复种子经 HKDF 派生的公开测试公钥；种子（26 字符 Crockford）只在 auth/01 向量中以公开测试值出现，禁止写入真实值。"
+}

@@ -1,0 +1,1420 @@
+{
+  "kind": "pack",
+  "pack": "harness/01-register-attach",
+  "fixturesVersion": "4.4.1",
+  "protocol": 4,
+  "phase": "P1",
+  "given": [
+    "seed/base"
+  ],
+  "precondition": {
+    "load": "seed/base.json",
+    "note": "seed 已有 h1(d3,acc0000000001) 与 attached 到 h1 的 a1/a2；a1 是 c2 成员。seed 设备 d1/d2 同时持有 app+harness 角色（v0.4 device_roles），本 pack 用 d1 的 harness 角色登录拿新 harnessToken（同设备可同时持 1 个 app + 1 个 harness token）；注册 h2（harness 序号从 seed=1 起 → h2）。"
+  },
+  "description": "harness/agent 接入（草案 §8 / 05 §2–§4）：harness 注册幂等（deviceId）与 400/409/403；GET/PATCH/DELETE harness；attach 独占 409、幂等 attachedAt 不变、跨账号 403、detach 保留成员但不可发消息（409 agent_not_attached）；心跳在线判定（活 SSE+lastSeen）/限流 429/无 SSE 仍 offline；删除 harness 级联 detach 与 closed 语义；harness 调 app 端点 403 forbidden_role。",
+  "harnessContract": {
+    "registerIdempotencyKey": "deviceId",
+    "types": [
+      "dsh",
+      "other"
+    ],
+    "nameChars": "1–64",
+    "version": "自由串，仅展示；协议判定只看 /info.protocol",
+    "initialOnline": false,
+    "heartbeatIntervalSec": 30,
+    "offlineAfterSec": 90,
+    "heartbeatMinIntervalSec": 10,
+    "maxHarnessesPerAccount": 10,
+    "maxAgentsPerAccount": 20,
+    "maxAgentsPerHarness": 32,
+    "attachmentSlotR1": null,
+    "attachConflictCode": "agent_already_attached",
+    "detachedSendCode": "agent_not_attached",
+    "crossAccountCode": "forbidden_owner",
+    "harnessOnAppEndpointCode": "forbidden_role"
+  },
+  "cases": [
+    {
+      "name": "harness-challenge-d1",
+      "tags": [
+        "P1",
+        "harness",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/challenge",
+        "json": {
+          "accountId": "acc0000000001",
+          "deviceId": "d1"
+        }
+      },
+      "capture": {
+        "hNonce": "json.nonce",
+        "hAt": "json.at"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "at": "$now",
+          "expiresAt": "$now+120000"
+        }
+      },
+      "asserts": [
+        "json.nonce =~ /^[A-Za-z0-9_-]{43}$/"
+      ],
+      "notes": "d1 用设备密钥挑战（d1 公钥 = RFC 8032 Test 1 公开向量）；d1 已持 app token，仍可再取 harness token（同设备 1 app + 1 harness）。"
+    },
+    {
+      "name": "harness-login-d1",
+      "tags": [
+        "P1",
+        "harness",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/login",
+        "json": {
+          "accountId": "acc0000000001",
+          "deviceId": "d1",
+          "nonce": "${hNonce}",
+          "at": "${hAt}",
+          "role": "harness"
+        }
+      },
+      "signWith": {
+        "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "canonical": "pod-v4-login\nacc0000000001\nd1\nharness\n${hNonce}\n${hAt}",
+        "inject": "request.json.signature"
+      },
+      "capture": {
+        "harnessToken": "json.token"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "role": "harness",
+          "deviceId": "d1"
+        }
+      },
+      "asserts": [
+        "json.token =~ /^[A-Za-z0-9_-]{43}$/"
+      ],
+      "notes": "v0.4 §5：登录 canonical 含 role=harness；d1 的 device_roles 同时含 app+harness；harnessToken 绑定 deviceId d1；d1 无 harness 记录，下一 case 用它注册 h2。"
+    },
+    {
+      "name": "harness-app-endpoint-forbidden-403",
+      "tags": [
+        "P1",
+        "harness",
+        "negative"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/conversations",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_h1}"
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "forbidden_role"
+        }
+      },
+      "notes": "A11：harness 不得调用 app 端点（会话列表）；harness 订阅集通过 /stream 的 hello/state 获取，补拉用 GET /conversations/{id}/messages。"
+    },
+    {
+      "name": "harness-register-idempotent-h1",
+      "tags": [
+        "P1",
+        "harness",
+        "register"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/harnesses",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_h1}"
+        },
+        "json": {
+          "type": "dsh",
+          "name": "改个名字试试",
+          "version": "9.9.9",
+          "capabilities": {
+            "markdown": true,
+            "images": true,
+            "voice": false,
+            "files": true,
+            "maxConcurrentTurns": 2,
+            "maxTextChars": 4000
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "created": false,
+          "harness": {
+            "harnessId": "h1",
+            "ownerAccountId": "acc0000000001",
+            "type": "dsh",
+            "name": "家里的 DSH",
+            "version": "0.4.2"
+          }
+        }
+      },
+      "notes": "幂等单元 deviceId：d3 已注册 h1 → created:false，且**不修改**字段（body 传的新 name/version 被忽略；改名/升级走 PATCH）。"
+    },
+    {
+      "name": "harness-register-new-h2",
+      "tags": [
+        "P1",
+        "harness",
+        "register"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/harnesses",
+        "headers": {
+          "Authorization": "Bearer ${harnessToken}"
+        },
+        "json": {
+          "type": "dsh",
+          "name": "客厅桥接",
+          "version": "0.5.0",
+          "capabilities": {
+            "markdown": true,
+            "images": true,
+            "voice": false,
+            "files": true,
+            "maxConcurrentTurns": 2,
+            "maxTextChars": 4000
+          }
+        }
+      },
+      "capture": {
+        "harnessId2": "json.harness.harnessId"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "created": true,
+          "harness": {
+            "harnessId": "h2",
+            "ownerAccountId": "acc0000000001",
+            "type": "dsh",
+            "name": "客厅桥接",
+            "version": "0.5.0",
+            "online": false,
+            "lastSeenAt": null
+          }
+        },
+        "jsonKeys": {
+          "required": [
+            "ok",
+            "created",
+            "harness"
+          ],
+          "optional": []
+        }
+      },
+      "asserts": [
+        "json.harness.online == false",
+        "json.harness.capabilities.maxConcurrentTurns == 2"
+      ],
+      "notes": "首次注册 created:true；初始 online=false（必须建立 harness SSE 才置 true）；capabilities 只做类型/范围校验并原样保存（≤4 KiB，未知字段原样保存）。"
+    },
+    {
+      "name": "harness-register-idempotent-h2",
+      "tags": [
+        "P1",
+        "harness",
+        "register"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/harnesses",
+        "headers": {
+          "Authorization": "Bearer ${harnessToken}"
+        },
+        "json": {
+          "type": "dsh",
+          "name": "客厅桥接",
+          "version": "0.5.0"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "created": false,
+          "harness": {
+            "harnessId": "h2"
+          }
+        }
+      },
+      "asserts": [
+        "json.harness.harnessId == ${harnessId2}"
+      ],
+      "notes": "同一 deviceId 重复注册 → 200 created:false，返回已有 h2（不产生 h3）。"
+    },
+    {
+      "name": "harness-register-invalid-type-400",
+      "tags": [
+        "P1",
+        "harness",
+        "register",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/harnesses",
+        "headers": {
+          "Authorization": "Bearer ${harnessToken}"
+        },
+        "json": {
+          "type": "bridge",
+          "name": "旧桥接"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_harness_type"
+        }
+      },
+      "notes": "type 只允许 dsh|other，其它值（含 v3 的 bridge）→ 400 invalid_harness_type；type 注册后不可改（换类型 = 删后重建）。"
+    },
+    {
+      "name": "harness-register-invalid-name-400",
+      "tags": [
+        "P1",
+        "harness",
+        "register",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/harnesses",
+        "headers": {
+          "Authorization": "Bearer ${harnessToken}"
+        },
+        "json": {
+          "type": "dsh",
+          "name": ""
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_harness_name"
+        }
+      },
+      "notes": "name 1–64 字符，空/超长 → 400 invalid_harness_name。"
+    },
+    {
+      "name": "harness-register-invalid-capabilities-400",
+      "tags": [
+        "P1",
+        "harness",
+        "register",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/harnesses",
+        "headers": {
+          "Authorization": "Bearer ${harnessToken}"
+        },
+        "json": {
+          "type": "dsh",
+          "name": "客厅桥接",
+          "capabilities": {
+            "maxConcurrentTurns": 33,
+            "maxTextChars": 4000
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_capabilities"
+        }
+      },
+      "notes": "capabilities 范围校验：maxConcurrentTurns 1–32、maxTextChars 100–4000；超范围 → 400 invalid_capabilities。"
+    },
+    {
+      "name": "harness-register-app-token-forbidden-403",
+      "tags": [
+        "P1",
+        "harness",
+        "register",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/harnesses",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "type": "dsh",
+          "name": "app 不能注册"
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "forbidden_role"
+        }
+      },
+      "notes": "POST /harnesses 只接受 harnessToken；app token → 403 forbidden_role。"
+    },
+    {
+      "name": "harness-list-app",
+      "tags": [
+        "P1",
+        "harness"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/harnesses",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "harnesses": [
+            {
+              "harnessId": "h1",
+              "ownerAccountId": "acc0000000001"
+            },
+            {
+              "harnessId": "h2",
+              "ownerAccountId": "acc0000000001"
+            }
+          ]
+        }
+      },
+      "asserts": [
+        "json.harnesses.length == 2"
+      ],
+      "notes": "owner app 可列本账号全部 harness（h1/h2）；顺序未冻结，断言只看集合大小与元素字段。"
+    },
+    {
+      "name": "harness-get-detail-h1",
+      "tags": [
+        "P1",
+        "harness"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/harnesses/h1",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "harness": {
+            "harnessId": "h1",
+            "ownerAccountId": "acc0000000001",
+            "type": "dsh",
+            "name": "家里的 DSH",
+            "agents": [
+              {
+                "agentId": "a1"
+              },
+              {
+                "agentId": "a2"
+              }
+            ]
+          }
+        }
+      },
+      "asserts": [
+        "json.harness.agents.length == 2"
+      ],
+      "notes": "owner app GET /harnesses/{id} 返回 harness 详情（含 agents[]，只列 attached 到它的 agent）；顺序不保证。"
+    },
+    {
+      "name": "harness-get-not-found-404",
+      "tags": [
+        "P1",
+        "harness",
+        "negative"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/harnesses/h99",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "harness_not_found"
+        }
+      },
+      "notes": "harnessId 不存在（含已删）→ 404 harness_not_found。"
+    },
+    {
+      "name": "harness-get-other-harness-forbidden-403",
+      "tags": [
+        "P1",
+        "harness",
+        "negative"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/harnesses/h1",
+        "headers": {
+          "Authorization": "Bearer ${harnessToken}"
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "forbidden_owner"
+        }
+      },
+      "notes": "harnessToken 只能访问自身（h2）：h2 的 token 读 h1（同账号另一 harness）→ 403 forbidden_owner，不泄露其它 harness。"
+    },
+    {
+      "name": "agent-attach-conflict-409",
+      "tags": [
+        "P1",
+        "harness",
+        "attach",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/agents/a1/attach",
+        "headers": {
+          "Authorization": "Bearer ${harnessToken}"
+        },
+        "json": {}
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "agent_already_attached"
+        }
+      },
+      "notes": "a1 已 attached 到 h1；h2 抢占 → 409 agent_already_attached（body 带 currentHarnessId，但该字段位置草案未冻结，此处只断言 status+code）。不做自动迁移：切换承载须 owner 先 force detach。"
+    },
+    {
+      "name": "agent-attach-idempotent-h1",
+      "tags": [
+        "P1",
+        "harness",
+        "attach"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/agents/a1/attach",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_h1}"
+        },
+        "json": {}
+      },
+      "capture": {
+        "a1AttachedAt": "json.agent.attachment.attachedAt"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "duplicate": true,
+          "agent": {
+            "agentId": "a1",
+            "attachment": {
+              "harnessId": "h1",
+              "status": "attached",
+              "slot": null
+            }
+          }
+        }
+      },
+      "asserts": [
+        "json.agent.attachment.slot == null"
+      ],
+      "notes": "承载者重复 attach → 200 幂等 duplicate:true，不改 attachedAt；attachment.slot R1 恒 null；不要求 harness 在线。"
+    },
+    {
+      "name": "agent-attach-idempotent-keeps-attachedat",
+      "tags": [
+        "P1",
+        "harness",
+        "attach"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/agents/a1/attach",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_h1}"
+        },
+        "json": {}
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "duplicate": true,
+          "agent": {
+            "agentId": "a1",
+            "attachment": {
+              "harnessId": "h1",
+              "status": "attached",
+              "attachedAt": "${a1AttachedAt}"
+            }
+          }
+        }
+      },
+      "asserts": [
+        "json.agent.attachment.attachedAt == ${a1AttachedAt}"
+      ],
+      "notes": "幂等 attach 的 attachedAt 保持首次值（不是 now），避免客户端误判「刚接入」。"
+    },
+    {
+      "name": "agent-detach-owner-force-a2",
+      "tags": [
+        "P1",
+        "harness",
+        "detach"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/agents/a2/detach",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "agent": {
+            "agentId": "a2",
+            "attachment": {
+              "status": "detached"
+            }
+          }
+        }
+      },
+      "asserts": [
+        "json.agent.attachment.status == \"detached\"",
+        "has(json.agent.attachment.detachedAt)"
+      ],
+      "notes": "owner 的 app token 可 force detach（处理失联 harness）；detachedAt=now；不删会话成员、不删消息。"
+    },
+    {
+      "name": "agent-attach-detached-a2-to-h2",
+      "tags": [
+        "P1",
+        "harness",
+        "attach"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/agents/a2/attach",
+        "headers": {
+          "Authorization": "Bearer ${harnessToken}"
+        },
+        "json": {}
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "agent": {
+            "agentId": "a2",
+            "online": false,
+            "attachment": {
+              "harnessId": "h2",
+              "status": "attached"
+            }
+          }
+        }
+      },
+      "asserts": [
+        "json.agent.online == false",
+        "json.agent.attachment.attachedAt >= $now-5000 && json.agent.attachment.attachedAt <= $now+5000"
+      ],
+      "notes": "detached → 任意同账号 harness 可重新 attach；attach 不要求 harness 在线。online = attached && harness.online：h2 无活 SSE → agent.online=false（「attached 但 offline」≠ detached）。"
+    },
+    {
+      "name": "agent-create-acc0000000002-a3",
+      "tags": [
+        "P1",
+        "harness",
+        "agent"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/agents",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        },
+        "json": {
+          "name": "小满助手",
+          "visibility": "private"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "agent": {
+            "agentId": "a3",
+            "ownerAccountId": "acc0000000002",
+            "name": "小满助手",
+            "visibility": "private",
+            "online": false,
+            "attachment": null
+          }
+        }
+      },
+      "asserts": [
+        "json.agent.deletedAt == null"
+      ],
+      "notes": "R1 只允许人（app）创建 agent；创建时不得指定 harness（带了忽略）；attachment 初始 null。"
+    },
+    {
+      "name": "agent-attach-cross-account-403",
+      "tags": [
+        "P1",
+        "harness",
+        "attach",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/agents/a3/attach",
+        "headers": {
+          "Authorization": "Bearer ${harnessToken}"
+        },
+        "json": {}
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "forbidden_owner"
+        }
+      },
+      "notes": "跨账号承载 R1 禁止：acc0000000001 的 h2 attach acc0000000002 的 a3 → 403 forbidden_owner（INV-4）。"
+    },
+    {
+      "name": "agent-attach-not-found-404",
+      "tags": [
+        "P1",
+        "harness",
+        "attach",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/agents/a99/attach",
+        "headers": {
+          "Authorization": "Bearer ${harnessToken}"
+        },
+        "json": {}
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "agent_not_found"
+        }
+      },
+      "notes": "agent 不存在/已删 → 404 agent_not_found（不泄露存在性）。"
+    },
+    {
+      "name": "agent-detach-not-carrier-403",
+      "tags": [
+        "P1",
+        "harness",
+        "detach",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/agents/a1/detach",
+        "headers": {
+          "Authorization": "Bearer ${harnessToken}"
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "forbidden_owner"
+        }
+      },
+      "notes": "detach 授权 = 承载 harness 或 agent owner：h2 不是 a1 承载者 → 403 forbidden_owner。"
+    },
+    {
+      "name": "agent-list-acc0000000001-only-own",
+      "tags": [
+        "P1",
+        "harness",
+        "agent"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/agents",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "agents": [
+            {
+              "agentId": "a1"
+            },
+            {
+              "agentId": "a2"
+            }
+          ]
+        }
+      },
+      "asserts": [
+        "json.agents.length == 2"
+      ],
+      "notes": "GET /agents 只返回自己是 owner 的 agent：a3 属 acc0000000002，不出现在 acc0000000001 列表。"
+    },
+    {
+      "name": "agent-get-other-owner-404",
+      "tags": [
+        "P1",
+        "harness",
+        "agent",
+        "negative"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/agents/a3",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "agent_not_found"
+        }
+      },
+      "notes": "a3 visibility=private 且 acc0000000001 非 owner → 404 agent_not_found（不可见统一按不存在返回）。"
+    },
+    {
+      "name": "agent-create-invalid-visibility-400",
+      "tags": [
+        "P1",
+        "harness",
+        "agent",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/agents",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "name": "公开助手",
+          "visibility": "public"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_visibility"
+        }
+      },
+      "notes": "visibility 只有 private|friends|group，没有 public（D10）→ 400 invalid_visibility。"
+    },
+    {
+      "name": "agent-create-invalid-name-400",
+      "tags": [
+        "P1",
+        "harness",
+        "agent",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/agents",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "name": ""
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_agent_name"
+        }
+      },
+      "notes": "agent name 1–32 字符，trim 后非空 → 400 invalid_agent_name。"
+    },
+    {
+      "name": "harness-patch-capabilities",
+      "tags": [
+        "P1",
+        "harness"
+      ],
+      "request": {
+        "method": "PATCH",
+        "path": "/harnesses/${harnessId2}",
+        "headers": {
+          "Authorization": "Bearer ${harnessToken}"
+        },
+        "json": {
+          "name": "客厅桥接-改",
+          "version": "0.5.1",
+          "capabilities": {
+            "markdown": true,
+            "images": false,
+            "voice": false,
+            "files": true,
+            "maxConcurrentTurns": 1,
+            "maxTextChars": 2000
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "harness": {
+            "harnessId": "${harnessId2}",
+            "name": "客厅桥接-改",
+            "version": "0.5.1"
+          }
+        }
+      },
+      "asserts": [
+        "json.harness.capabilities.maxTextChars == 2000"
+      ],
+      "notes": "PATCH /harnesses/{id}（harnessToken 自身）可改 name/version/capabilities；不可改 type/owner；未知字段忽略。"
+    },
+    {
+      "name": "harness-patch-app-token-forbidden-403",
+      "tags": [
+        "P1",
+        "harness",
+        "negative"
+      ],
+      "request": {
+        "method": "PATCH",
+        "path": "/harnesses/${harnessId2}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "name": "app 改不了"
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "forbidden_role"
+        }
+      },
+      "notes": "PATCH 只接受 harness 自身 token；owner 的 app token → 403 forbidden_role（与 GET 的 app+owner 权限不同）。"
+    },
+    {
+      "name": "create-dm-agent-a2",
+      "tags": [
+        "P1",
+        "harness",
+        "conversations"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/conversations",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "type": "dm_agent",
+          "agentId": "a2"
+        }
+      },
+      "capture": {
+        "dmAgentConvId": "json.conversation.conversationId"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "created": true,
+          "conversation": {
+            "conversationId": "c3",
+            "type": "dm_agent",
+            "title": "备用助手",
+            "members": [
+              {
+                "kind": "account",
+                "id": "acc0000000001"
+              },
+              {
+                "kind": "agent",
+                "id": "a2"
+              }
+            ]
+          }
+        }
+      },
+      "notes": "a2 属 owner acc0000000001、visibility=private（owner 可见）、当前 attached 到 h2 → 可建 dm_agent；会话序号 seed=2 → c3。"
+    },
+    {
+      "name": "agent-detach-a2-by-carrier",
+      "tags": [
+        "P1",
+        "harness",
+        "detach"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/agents/a2/detach",
+        "headers": {
+          "Authorization": "Bearer ${harnessToken}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "agent": {
+            "agentId": "a2",
+            "attachment": {
+              "status": "detached"
+            }
+          }
+        }
+      },
+      "notes": "承载者 h2 自行 detach a2；detach 保留会话成员（c3 中 a2 仍是 agent 成员），不删消息/游标。"
+    },
+    {
+      "name": "send-to-detached-agent-409",
+      "tags": [
+        "P1",
+        "harness",
+        "detach",
+        "negative"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/${dmAgentConvId}/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-h-0001",
+          "text": "你还在吗"
+        }
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "agent_not_attached"
+        }
+      },
+      "notes": "detach 后该 agent 不能作为 DM 目标 → 409 agent_not_attached；消息不落库、不分配 seq。"
+    },
+    {
+      "name": "agent-reattach-a2",
+      "tags": [
+        "P1",
+        "harness",
+        "attach"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/agents/a2/attach",
+        "headers": {
+          "Authorization": "Bearer ${harnessToken}"
+        },
+        "json": {}
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "agent": {
+            "attachment": {
+              "harnessId": "${harnessId2}",
+              "status": "attached"
+            }
+          }
+        }
+      },
+      "notes": "detached → 重新 attach 成功（可换/回同 harness）；会话成员资格保留。"
+    },
+    {
+      "name": "send-to-reattached-agent-ok",
+      "tags": [
+        "P1",
+        "harness",
+        "conversations"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/${dmAgentConvId}/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-h-0002",
+          "text": "重新接上了"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "duplicate": false,
+          "message": {
+            "messageId": "m8",
+            "conversationId": "c3",
+            "seq": 1
+          }
+        }
+      },
+      "notes": "重新 attached 后可发送：c3 首条消息 m8/seq1。对比上一 409 证明 agent_not_attached 只由 attachment 状态触发，与 online 无关。"
+    },
+    {
+      "name": "harness-heartbeat-online-h1",
+      "tags": [
+        "P1",
+        "harness",
+        "online",
+        "sse"
+      ],
+      "sseListen": {
+        "token": "${token_acc0000000001_h1}",
+        "openBefore": "harness-heartbeat-online-h1",
+        "timeoutMs": 1000
+      },
+      "request": {
+        "method": "POST",
+        "path": "/harnesses/h1/heartbeat",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_h1}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "online": true,
+          "serverAt": "$now",
+          "heartbeatIntervalSec": 30,
+          "offlineAfterSec": 90
+        }
+      },
+      "asserts": [
+        "json.serverAt >= $now-5000 && json.serverAt <= $now+5000"
+      ],
+      "notes": "h1 有活 SSE + 心跳刷新 lastSeenAt → online=true；间隔/阈值以响应返回值为准（桥接不得写死）。心跳按设备限流，最小间隔 10s。"
+    },
+    {
+      "name": "harness-heartbeat-rate-limited-429",
+      "tags": [
+        "P1",
+        "harness",
+        "online",
+        "negative",
+        "rate-limit"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/harnesses/h1/heartbeat",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_h1}"
+        }
+      },
+      "expect": {
+        "status": 429,
+        "ok": false,
+        "json": {
+          "code": "too_many_requests"
+        },
+        "details": {
+          "retryAfterMs": "${anyInt}"
+        },
+        "headers": {
+          "Retry-After": "${anyIntAsString}"
+        }
+      },
+      "notes": "心跳最小间隔 10s（可配）：固定测试时钟下紧接上一 case 再心跳 → 429 too_many_requests（注意与消息/typing 的 rate_limited 区分）。"
+    },
+    {
+      "name": "harness-heartbeat-h2-offline-without-sse",
+      "tags": [
+        "P1",
+        "harness",
+        "online"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/harnesses/${harnessId2}/heartbeat",
+        "headers": {
+          "Authorization": "Bearer ${harnessToken}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "online": false
+        }
+      },
+      "notes": "心跳刷新 lastSeenAt，但 h2 无活 SSE → 对外仍 offline（区分「进程活着」与「能收消息」）；online = 存在活 SSE 且 now-lastSeenAt ≤ offlineAfterSec。"
+    },
+    {
+      "name": "agent-online-false-when-harness-offline",
+      "tags": [
+        "P1",
+        "harness",
+        "online"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/agents/a2",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "agent": {
+            "agentId": "a2",
+            "online": false,
+            "attachment": {
+              "harnessId": "${harnessId2}",
+              "status": "attached"
+            }
+          }
+        }
+      },
+      "notes": "agent.online = attachment.attached && harness.online：h2 心跳过但无活 SSE → 仍 false（attached 但 offline ≠ detached）。"
+    },
+    {
+      "name": "harness-delete-h2-cascade",
+      "tags": [
+        "P1",
+        "harness",
+        "delete"
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/harnesses/${harnessId2}",
+        "headers": {
+          "Authorization": "Bearer ${harnessToken}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "detachedAgents": [
+            {
+              "agentId": "a2"
+            }
+          ]
+        }
+      },
+      "asserts": [
+        "json.detachedAgents.length == 1"
+      ],
+      "notes": "harness 自身可删（owner app 也可以）：级联把承载 agent 置 detached、推 state、向该 SSE 发 closed{reason:\"harness_deleted\"}；响应 detachedAgents[] 列出被解绑 agent（元素形状 05 只写 detachedAgents[]，此处按对象 {agentId} 部分匹配）。"
+    },
+    {
+      "name": "agent-a2-detached-after-harness-delete",
+      "tags": [
+        "P1",
+        "harness",
+        "delete"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/agents/a2",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "agent": {
+            "agentId": "a2",
+            "online": false,
+            "attachment": {
+              "status": "detached"
+            }
+          }
+        }
+      },
+      "notes": "harness 删除后 a2 的 attachment=detached、online=false；agent 本身与历史消息保留（软删只针对 agent 删除）。"
+    },
+    {
+      "name": "harness-get-h2-after-delete-404",
+      "tags": [
+        "P1",
+        "harness",
+        "delete",
+        "negative"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/harnesses/${harnessId2}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "harness_not_found"
+        }
+      },
+      "notes": "删除后 harnessId 不再可见 → 404 harness_not_found。"
+    },
+    {
+      "name": "harness-challenge-d2",
+      "tags": [
+        "P1",
+        "harness",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/challenge",
+        "json": {
+          "accountId": "acc0000000001",
+          "deviceId": "d2"
+        }
+      },
+      "capture": {
+        "h2Nonce": "json.nonce",
+        "h2At": "json.at"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true
+      },
+      "asserts": [
+        "json.nonce =~ /^[A-Za-z0-9_-]{43}$/"
+      ],
+      "notes": "为「账号 harness 上限」用例准备 d2 的 harness token（d2 公钥 = RFC 8032 Test 2 公开向量）；d2 当前无 harness 记录。"
+    },
+    {
+      "name": "harness-login-d2",
+      "tags": [
+        "P1",
+        "harness",
+        "auth"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/auth/login",
+        "json": {
+          "accountId": "acc0000000001",
+          "deviceId": "d2",
+          "nonce": "${h2Nonce}",
+          "at": "${h2At}",
+          "role": "harness"
+        }
+      },
+      "signWith": {
+        "seedHex": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+        "canonical": "pod-v4-login\nacc0000000001\nd2\nharness\n${h2Nonce}\n${h2At}",
+        "inject": "request.json.signature"
+      },
+      "capture": {
+        "harnessToken2": "json.token"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "role": "harness",
+          "deviceId": "d2"
+        }
+      },
+      "notes": "d2 的 harness role token（d2 的 device_roles 含 app+harness，二者 token 并存不互踢）。"
+    },
+    {
+      "name": "harness-register-limit-409",
+      "tags": [
+        "P1",
+        "harness",
+        "register",
+        "negative",
+        "requiresTestHook"
+      ],
+      "setup": {
+        "action": "fillHarnesses",
+        "accountId": "acc0000000001",
+        "count": 10
+      },
+      "request": {
+        "method": "POST",
+        "path": "/harnesses",
+        "headers": {
+          "Authorization": "Bearer ${harnessToken2}"
+        },
+        "json": {
+          "type": "dsh",
+          "name": "第 11 台"
+        }
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "too_many_harnesses"
+        }
+      },
+      "notes": "每账号 harness ≤10（与设备上限一致）：账号已满 10 台时新 deviceId 注册 → 409 too_many_harnesses（幂等已存在的 deviceId 走 created:false，不受此限）。requiresTestHook：setup 填满 harness 数；不可执行时只按 status+code 静态对拍。"
+    }
+  ]
+}

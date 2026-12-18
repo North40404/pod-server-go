@@ -1,0 +1,603 @@
+{
+  "kind": "frames",
+  "pack": "sse/01-frames",
+  "fixturesVersion": "4.4.1",
+  "protocol": 4,
+  "phase": "P1",
+  "given": [
+    "seed/base"
+  ],
+  "description": "SSE 帧黄金样例（data-only JSON，按 kind 判别）：hello(app/harness)、message(实时/补发)、read、typing(start/stop)、state(rev_changed/replay_complete)、closed、device_request(created/resolved，v0.4 §9.4)，以及 R2 预留 friend 帧；另含线格式契约与 13 项 closed.reason / 8 个 friend.sub / 2 项 device_request.event 枚举。device_request 只发该账号 app 连接、不推 harness、不补发。",
+  "wire": {
+    "endpoint": "GET /stream",
+    "contentType": "text/event-stream; charset=utf-8",
+    "headers": {
+      "Cache-Control": "no-cache, no-transform",
+      "X-Accel-Buffering": "no"
+    },
+    "frameEncoding": "data: <单行 JSON>\\n\\n",
+    "dataOnly": true,
+    "forbidLines": [
+      "event:",
+      "id:",
+      "retry:"
+    ],
+    "relyOnLastEventId": false,
+    "heartbeat": {
+      "rawLine": ": keep-alive",
+      "intervalMs": 15000
+    },
+    "firstFrame": "hello",
+    "helloProtocolMustEqualInfoProtocol": 4
+  },
+  "closedReasons": [
+    "banned",
+    "account_deleted",
+    "device_revoked",
+    "token_revoked",
+    "token_rotated",
+    "token_replaced",
+    "password_changed",
+    "account_recovered",
+    "logout",
+    "slow_consumer",
+    "connection_limit",
+    "server_shutdown",
+    "harness_deleted"
+  ],
+  "friendSubs": [
+    "request",
+    "accepted",
+    "rejected",
+    "cancelled",
+    "removed",
+    "blocked",
+    "unblocked",
+    "privacy"
+  ],
+  "cases": [
+    {
+      "name": "hello-app",
+      "tags": [
+        "P1",
+        "sse",
+        "frames"
+      ],
+      "scenario": "app 连接建立（无 since，无需补发）",
+      "frames": [
+        {
+          "kind": "hello",
+          "protocol": 4,
+          "role": "app",
+          "accountId": "acc0000000001",
+          "deviceId": "d1",
+          "rev": 100,
+          "serverTime": "$now",
+          "replaying": false,
+          "replayMax": 500
+        }
+      ],
+      "expect": {
+        "jsonAbsent": [
+          "frames[0].harnessId",
+          "frames[0].agents",
+          "frames[0].heartbeatIntervalSec",
+          "frames[0].offlineAfterSec"
+        ]
+      },
+      "notes": "app 的 hello 不含 harness 扩展字段；hello.protocol 必须与 /info.protocol 一致（=4）。"
+    },
+    {
+      "name": "hello-harness",
+      "tags": [
+        "P1",
+        "sse",
+        "frames",
+        "harness"
+      ],
+      "scenario": "harness 连接建立（h1，已 attach a1/a2）",
+      "frames": [
+        {
+          "kind": "hello",
+          "protocol": 4,
+          "role": "harness",
+          "accountId": "acc0000000001",
+          "deviceId": "d3",
+          "harnessId": "h1",
+          "rev": 100,
+          "serverTime": "$now",
+          "replaying": false,
+          "replayMax": 500,
+          "agents": [
+            {
+              "agentId": "a1"
+            },
+            {
+              "agentId": "a2"
+            }
+          ],
+          "heartbeatIntervalSec": 30,
+          "offlineAfterSec": 90
+        }
+      ],
+      "asserts": [
+        "frames[0].agents.length == 2"
+      ],
+      "notes": "agents[] 只列当前 attached 的 agent（a1/a2 均 attached 到 h1）；顺序不保证，断言只看集合大小与元素 agentId。"
+    },
+    {
+      "name": "hello-app-replaying",
+      "tags": [
+        "P1",
+        "sse",
+        "frames",
+        "reconnect"
+      ],
+      "scenario": "带 since 重连：replaying=true，补发后发 state{replay_complete}",
+      "frames": [
+        {
+          "kind": "hello",
+          "protocol": 4,
+          "role": "app",
+          "accountId": "acc0000000001",
+          "deviceId": "d1",
+          "rev": 100,
+          "serverTime": "$now",
+          "replaying": true,
+          "replayMax": 500
+        }
+      ],
+      "notes": "replaying 仅当请求带非空 since 时为 true；补发顺序见 sse/02。"
+    },
+    {
+      "name": "message-realtime",
+      "tags": [
+        "P1",
+        "sse",
+        "frames",
+        "messages"
+      ],
+      "scenario": "c1 收到 acc0000000002 新消息（seq=4）；发给 acc0000000001 的 app 连接",
+      "frames": [
+        {
+          "kind": "message",
+          "conversationId": "c1",
+          "message": {
+            "messageId": "m8",
+            "conversationId": "c1",
+            "seq": 4,
+            "sender": {
+              "kind": "account",
+              "id": "acc0000000002",
+              "name": "小满"
+            },
+            "text": "在吗",
+            "at": "$now",
+            "attachments": [],
+            "mentions": []
+          }
+        }
+      ],
+      "notes": "message 帧负载是完整 Message；客户端按 (conversationId,seq) 去重；不推「列表」帧。"
+    },
+    {
+      "name": "message-replay",
+      "tags": [
+        "P1",
+        "sse",
+        "frames",
+        "reconnect"
+      ],
+      "scenario": "since=c1:2 时补发 c1 的 seq=3（m3）",
+      "frames": [
+        {
+          "kind": "message",
+          "conversationId": "c1",
+          "message": {
+            "messageId": "m3",
+            "conversationId": "c1",
+            "seq": 3,
+            "sender": {
+              "kind": "account",
+              "id": "acc0000000001",
+              "name": "阿岚"
+            },
+            "text": "明天见",
+            "at": "$now-3400000",
+            "attachments": [],
+            "mentions": []
+          }
+        }
+      ],
+      "notes": "补发帧与实时帧同形，按 seq 升序、不改变 rev、不计未读（客户端去重后重算）。"
+    },
+    {
+      "name": "message-to-harness-no-read-typing",
+      "tags": [
+        "P1",
+        "sse",
+        "frames",
+        "harness"
+      ],
+      "scenario": "harness 订阅 c2 收到 acc0000000001 新消息；同一连接不得收到 read/typing 帧",
+      "frames": [
+        {
+          "kind": "message",
+          "conversationId": "c2",
+          "message": {
+            "messageId": "m9",
+            "conversationId": "c2",
+            "seq": 5,
+            "sender": {
+              "kind": "account",
+              "id": "acc0000000001",
+              "name": "阿岚"
+            },
+            "text": "再看一下",
+            "at": "$now",
+            "attachments": [],
+            "mentions": []
+          }
+        }
+      ],
+      "expect": {
+        "forbiddenKinds": [
+          "read",
+          "typing"
+        ]
+      },
+      "notes": "A7：read/typing 不下发 harness；harness 也不应收到自身承载 agent 发出的消息（去回显）。"
+    },
+    {
+      "name": "read-frame",
+      "tags": [
+        "P1",
+        "sse",
+        "frames",
+        "read-receipt"
+      ],
+      "scenario": "d1 上报 c1 已读到 seq=2 后，推给同账号 d2 的 app 连接",
+      "frames": [
+        {
+          "kind": "read",
+          "conversationId": "c1",
+          "readSeq": 2,
+          "deviceId": "d1",
+          "at": "$now"
+        }
+      ],
+      "notes": "read 帧只推同账号其它 app 连接，不跨账号、不下发 harness。"
+    },
+    {
+      "name": "typing-start",
+      "tags": [
+        "P1",
+        "sse",
+        "frames",
+        "typing"
+      ],
+      "scenario": "acc0000000002 在 c1 开始输入（start），服务端 TTL 5s",
+      "frames": [
+        {
+          "kind": "typing",
+          "conversationId": "c1",
+          "member": {
+            "kind": "account",
+            "id": "acc0000000002"
+          },
+          "state": "start",
+          "expiresAt": "$now+5000"
+        }
+      ],
+      "notes": "typing 帧发给同会话其它 app 连接（不含发送者、不下发 harness）；不回发发送者。"
+    },
+    {
+      "name": "typing-stop",
+      "tags": [
+        "P1",
+        "sse",
+        "frames",
+        "typing"
+      ],
+      "scenario": "acc0000000002 停止输入（stop）",
+      "frames": [
+        {
+          "kind": "typing",
+          "conversationId": "c1",
+          "member": {
+            "kind": "account",
+            "id": "acc0000000002"
+          },
+          "state": "stop",
+          "expiresAt": "$now"
+        }
+      ],
+      "notes": "stop 或到期即熄灭；客户端兜底 10s。"
+    },
+    {
+      "name": "state-rev-changed",
+      "tags": [
+        "P1",
+        "sse",
+        "frames",
+        "sync"
+      ],
+      "scenario": "结构变化（会话创建/成员变化/好友关系等）bump rev 后推送",
+      "frames": [
+        {
+          "kind": "state",
+          "rev": 101,
+          "reason": "rev_changed"
+        }
+      ],
+      "notes": "客户端据此 GET /sync?sinceRev=<本地 rev> 拉结构；同一 rev 只处理一次。"
+    },
+    {
+      "name": "state-replay-complete",
+      "tags": [
+        "P1",
+        "sse",
+        "frames",
+        "reconnect"
+      ],
+      "scenario": "重连补发完成后发送的边界标记",
+      "frames": [
+        {
+          "kind": "state",
+          "rev": 100,
+          "reason": "replay_complete"
+        }
+      ],
+      "notes": "仅当请求带非空 since 时发送；不改变 rev 语义，客户端据此结束「同步中」。"
+    },
+    {
+      "name": "device-request-created",
+      "tags": [
+        "P1",
+        "sse",
+        "frames",
+        "device-request"
+      ],
+      "scenario": "acc0000000001 有新设备 pending（roles=[app]），推给该账号全部 app 连接（v0.4 §6.1/§9.4）",
+      "frames": [
+        {
+          "kind": "device_request",
+          "event": "created",
+          "requestId": "dr1",
+          "state": "pending",
+          "deviceId": "d9",
+          "newDevicePubkey": "xA9MdIDOWRFlFNUJcLPvr63O5tE928p2a8XX5_qkx78",
+          "fingerprint": "6cf8a643171b990c",
+          "roles": [
+            "app"
+          ],
+          "expiresAt": "$now+600000",
+          "serverTime": "$now"
+        }
+      ],
+      "notes": "帧负载：event=created、state=pending、requestId/deviceId/指纹/roles/expiresAt；requestToken 绝不出现在 SSE/日志。"
+    },
+    {
+      "name": "device-request-resolved",
+      "tags": [
+        "P1",
+        "sse",
+        "frames",
+        "device-request"
+      ],
+      "scenario": "pending 被批准/拒绝后推 resolved（本样例 approved）",
+      "frames": [
+        {
+          "kind": "device_request",
+          "event": "resolved",
+          "requestId": "dr1",
+          "state": "approved",
+          "deviceId": "d9",
+          "newDevicePubkey": "xA9MdIDOWRFlFNUJcLPvr63O5tE928p2a8XX5_qkx78",
+          "fingerprint": "6cf8a643171b990c",
+          "roles": [
+            "app"
+          ],
+          "expiresAt": "$now+600000",
+          "serverTime": "$now"
+        }
+      ],
+      "notes": "终态 state ∈ approved|rejected；批准事务同时 bump rev → 客户端随后收 state{rev_changed}。"
+    },
+    {
+      "name": "device-request-event-enumeration",
+      "tags": [
+        "P1",
+        "sse",
+        "contract",
+        "device-request"
+      ],
+      "scenario": "device_request.event 全量枚举（2 项）对拍",
+      "expect": {
+        "enum": {
+          "field": "device_request.event",
+          "values": [
+            "created",
+            "resolved"
+          ],
+          "exact": true
+        }
+      },
+      "notes": "实现不得输出 created/resolved 之外的 event（v0.4 §9.4）。"
+    },
+    {
+      "name": "closed-sample-banned",
+      "tags": [
+        "P1",
+        "sse",
+        "frames",
+        "closed"
+      ],
+      "scenario": "账号封禁导致连接关闭",
+      "frames": [
+        {
+          "kind": "closed",
+          "reason": "banned"
+        }
+      ],
+      "notes": "closed 推完即 end()；客户端按 §5.5 表决定是否重连（本 reason 为致命，不自动重连）。"
+    },
+    {
+      "name": "closed-reason-enumeration",
+      "tags": [
+        "P1",
+        "sse",
+        "contract",
+        "closed"
+      ],
+      "scenario": "closed.reason 全量枚举（13 项）对拍",
+      "expect": {
+        "enum": {
+          "field": "closed.reason",
+          "values": [
+            "banned",
+            "account_deleted",
+            "device_revoked",
+            "token_revoked",
+            "token_rotated",
+            "token_replaced",
+            "password_changed",
+            "account_recovered",
+            "logout",
+            "slow_consumer",
+            "connection_limit",
+            "server_shutdown",
+            "harness_deleted"
+          ],
+          "exact": true
+        }
+      },
+      "notes": "实现不得输出 §5.5 之外的 reason（如 internal/superseded/error）。"
+    },
+    {
+      "name": "friend-frame-request",
+      "tags": [
+        "R2",
+        "sse",
+        "frames",
+        "social"
+      ],
+      "scenario": "acc0000000003 向 acc0000000001 发起好友申请，推给 acc0000000001 的 app 连接（R2 预留，不阻塞 P1）",
+      "frames": [
+        {
+          "kind": "friend",
+          "sub": "request",
+          "at": "$now",
+          "request": {
+            "requestId": "fr1",
+            "direction": "incoming",
+            "from": {
+              "accountId": "acc0000000003",
+              "nickname": "",
+              "avatar": ""
+            },
+            "to": {
+              "accountId": "acc0000000001",
+              "nickname": "",
+              "avatar": ""
+            },
+            "state": "pending",
+            "message": "在群里看到你",
+            "createdAt": "$now"
+          }
+        }
+      ],
+      "notes": "friend 帧仅 app 连接；R1 解析器必须容忍未知 kind；多设备按 requestId 幂等去重。"
+    },
+    {
+      "name": "friend-sub-enumeration",
+      "tags": [
+        "R2",
+        "sse",
+        "contract",
+        "social"
+      ],
+      "scenario": "friend.sub 全量枚举（8 项）对拍",
+      "expect": {
+        "enum": {
+          "field": "friend.sub",
+          "values": [
+            "request",
+            "accepted",
+            "rejected",
+            "cancelled",
+            "removed",
+            "blocked",
+            "unblocked",
+            "privacy"
+          ],
+          "exact": true
+        }
+      }
+    },
+    {
+      "name": "heartbeat-comment-line",
+      "tags": [
+        "P1",
+        "sse",
+        "wire"
+      ],
+      "scenario": "空闲连接每 15s 一行注释心跳",
+      "frames": [
+        {
+          "raw": ": keep-alive"
+        }
+      ],
+      "notes": "注释行不是 data 帧；客户端解析器必须跳过以 ':' 开头的行；心跳不改变连接状态。"
+    },
+    {
+      "name": "wire-format-contract",
+      "tags": [
+        "P1",
+        "sse",
+        "contract",
+        "wire"
+      ],
+      "scenario": "帧编码契约：data-only JSON、禁止 event:/id:/retry: 行",
+      "expect": {
+        "wire": {
+          "linePrefix": "data: ",
+          "frameSeparator": "\n\n",
+          "dataOnly": true,
+          "forbidLinePrefixes": [
+            "event:",
+            "id:",
+            "retry:"
+          ],
+          "noLastEventId": true,
+          "jsonSingleLine": true,
+          "jsonFieldNaming": "camelCase"
+        }
+      },
+      "notes": "帧类型只在 JSON 的 kind 字段；实现不得依赖 Last-Event-ID。"
+    },
+    {
+      "name": "frame-order-connect-realtime",
+      "tags": [
+        "P1",
+        "sse",
+        "contract"
+      ],
+      "scenario": "一次连接内的帧顺序契约",
+      "expect": {
+        "order": {
+          "prefix": [
+            "hello"
+          ],
+          "reconnectPrefix": [
+            "hello",
+            "message*",
+            "state(replay_complete)",
+            "message*/read/typing/state/closed/friend*/device_request*"
+          ]
+        }
+      },
+      "notes": "首帧必须 hello；带 since 时补发 message 先于实时帧，随后 state{reason:'replay_complete'}；实现不能保证时客户端按去重键兜底。"
+    }
+  ]
+}

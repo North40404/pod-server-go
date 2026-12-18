@@ -1,0 +1,590 @@
+{
+  "kind": "pack",
+  "pack": "auth/01-canonical-vectors",
+  "fixturesVersion": "4.4.1",
+  "protocol": 4,
+  "phase": "P1",
+  "given": [],
+  "description": "认证密码学向量（fixtures 4.4.0 / 登录与设备信任 v0.4）：RFC 8032 §7.1 Test 1/2/3 公开密钥对、恢复种子 26 字符 Crockford 位序 + HKDF 派生 + 指纹向量，以及 v0.4 六个 canonical 域（登录含 role、密码登录、恢复持有证明、新设备 pending、批准、恢复种子找回）的精确字节与固定签名（seed 为公开测试值，非真实密钥）。",
+  "cases": [
+    {
+      "name": "rfc8032-test1-pubkey-pairing",
+      "tags": [
+        "P1",
+        "vector",
+        "auth"
+      ],
+      "vector": {
+        "algorithm": "ed25519",
+        "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "messageHex": "",
+        "signatureHex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+        "signatureBase64url": "5VZDAMNgrHKQhuLMgG6CioSHfx645dl02HPgZSJJAVVfuIIVkKM7rMYeOXAc-bRr0lv18FlbviRlUUFDjnoQCw"
+      },
+      "expect": {
+        "verify": {
+          "valid": true,
+          "pubkeyBase64url": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+          "pubkeyHex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        }
+      },
+      "asserts": [
+        "pubkey.decodedLengthBytes == 32",
+        "pubkey.base64url.length == 43",
+        "signature.decodedLengthBytes == 64",
+        "signature.base64url.length == 86"
+      ],
+      "notes": "RFC 8032 §7.1 Test 1（空消息）公开向量，用于锁定实现使用的密钥对与编码；任何改动都必须同步 materials.rfc8032Test1。"
+    },
+    {
+      "name": "rfc8032-test2-pubkey-pairing",
+      "tags": [
+        "P1",
+        "vector",
+        "auth"
+      ],
+      "vector": {
+        "algorithm": "ed25519",
+        "seedHex": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+        "messageHex": "72",
+        "signatureHex": "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+        "signatureBase64url": "kqAJqfDUyrhyDoILX2QlQKKye1QWUD-Ps3YiI-vbadoIWsHkPhWZbkWPNhPQ8R2MOHsurrQwKu6wDSkWErsMAA"
+      },
+      "expect": {
+        "verify": {
+          "valid": true,
+          "pubkeyBase64url": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+          "pubkeyHex": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+        }
+      },
+      "notes": "RFC 8032 §7.1 Test 2（消息 0x72）公开向量；auth/02 新设备 pending/app 设备与矩阵用例使用该密钥对。"
+    },
+    {
+      "name": "rfc8032-test3-pubkey-pairing",
+      "tags": [
+        "P1",
+        "vector",
+        "auth"
+      ],
+      "vector": {
+        "algorithm": "ed25519",
+        "seedHex": "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+        "messageHex": "af82",
+        "signatureHex": "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+        "signatureBase64url": "YpHWV97sJAJIJ-acOr4BowzlSKKEdDpEXjaA19taw6wY_5tTjRbykK5n92CYTcZZSnwV6XFu0o3AJ77O6h7ECg"
+      },
+      "expect": {
+        "verify": {
+          "valid": true,
+          "pubkeyBase64url": "_FHNjmIYoaONpH7QAjDwWAgW7RO6MwOsXeuRFUiQgCU",
+          "pubkeyHex": "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"
+        }
+      },
+      "notes": "RFC 8032 §7.1 Test 3（消息 0xaf82）/ harness 桥接设备密钥对（v0.4 §10.1 用户批准路径）。"
+    },
+    {
+      "name": "recovery-seed-derivation-account1",
+      "tags": [
+        "P1",
+        "vector",
+        "auth",
+        "recovery"
+      ],
+      "vector": {
+        "algorithm": "recovery-seed",
+        "seedUtf8": "rhw7523ykntr8rd9ynsw21jnf8",
+        "hkdfInfo": "pod-recovery-v1"
+      },
+      "expect": {
+        "valid": true,
+        "seedIkmHex": "c47872887e9d758461a9f573c106557a",
+        "ed25519SeedHex": "21a03676aefc600fafa55932c2ae1b8ad77ef670e52a9b6025030f208f9a8da5",
+        "pubkeyBase64url": "JnjAsAFZfVs1OegbxtQvMuaZxf66HN5XvQuVeDw0Fq4",
+        "fingerprint": "dc256954c90eaee8"
+      },
+      "asserts": [
+        "recovery.seedUtf8.length == 26",
+        "recovery.pubkeyBase64url.length == 43",
+        "recovery.fingerprint =~ /^[0-9a-f]{16}$/"
+      ],
+      "notes": "v0.4 §3.1 字节级冻结：16 字节种子 → 26 字符 Crockford（MSB-first，前 25 组=125 bit，剩余 3 bit 左移 2 位补 0；第 26 字符只能是 0/4/8/c/g/m/r/w）→ HKDF-SHA256(salt=空, info=\"pod-recovery-v1\", L=32) → ed25519 恢复密钥对。"
+    },
+    {
+      "name": "recovery-seed-derivation-rotated",
+      "tags": [
+        "P1",
+        "vector",
+        "auth",
+        "recovery"
+      ],
+      "vector": {
+        "algorithm": "recovery-seed",
+        "seedUtf8": "kmyvedqkqtjhrgq54vpvwqpvv0",
+        "hkdfInfo": "pod-recovery-v1"
+      },
+      "expect": {
+        "valid": true,
+        "seedIkmHex": "9d3db736f3bea51c42e526edbe5edbd8",
+        "ed25519SeedHex": "4ea17fedef1085e4201ca2c9dd363802fc10f88e6ed73b628f6ec40152959d7b",
+        "pubkeyBase64url": "CnJgNzbSgb3njbF9dC9chCkdw0FMyvU57e_MbDpggtg",
+        "fingerprint": "19b67f15eea819bd"
+      },
+      "notes": "找回后新种子的派生向量（新恢复公钥）；与 account1 旧种子不同，且第 26 字符低 2 bit 均为 0。"
+    },
+    {
+      "name": "recovery-seed-invalid-last-char",
+      "tags": [
+        "P1",
+        "vector",
+        "auth",
+        "recovery",
+        "negative"
+      ],
+      "vector": {
+        "algorithm": "recovery-seed",
+        "seedUtf8": "rhw7523ykntr8rd9ynsw21jnf9",
+        "hkdfInfo": "pod-recovery-v1"
+      },
+      "expect": {
+        "valid": false,
+        "note": "第 26 字符 9 的低 2 bit = 01 ≠ 0，按 v0.4 §3.1 非法。"
+      },
+      "notes": "第 26 字符低 2 bit 必须为 0：把合法种子的末字符 8 改成 9（低 2 bit=01）必须解码失败；客户端输入校验失败应提示种子格式错误，不得发起找回。"
+    },
+    {
+      "name": "fingerprint-rfc8032-test1",
+      "tags": [
+        "P1",
+        "vector",
+        "auth",
+        "fingerprint"
+      ],
+      "vector": {
+        "algorithm": "fingerprint",
+        "pubkeyBase64url": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+      },
+      "expect": {
+        "fingerprint": "21fe31dfa154a261"
+      },
+      "asserts": [
+        "fingerprint.hex.length == 16",
+        "fingerprint.hex =~ /^[0-9a-f]{16}$/"
+      ],
+      "notes": "指纹冻结口径（v0.4 §0-4/§9.2）：SHA-256(raw 32 字节公钥) 前 8 字节、16 位小写 hex；canonical 用无分组小写 hex，展示分组 xxxx-xxxx-xxxx-xxxx。"
+    },
+    {
+      "name": "fingerprint-app-pending-device",
+      "tags": [
+        "P1",
+        "vector",
+        "auth",
+        "fingerprint"
+      ],
+      "vector": {
+        "algorithm": "fingerprint",
+        "pubkeyBase64url": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw"
+      },
+      "expect": {
+        "fingerprint": "39f713d0a644253f"
+      },
+      "notes": "auth/02 新设备 pending/批准/设备列表使用的公开测试设备公钥指纹。"
+    },
+    {
+      "name": "canonical-login-exact-bytes",
+      "tags": [
+        "P1",
+        "vector",
+        "auth"
+      ],
+      "vector": {
+        "algorithm": "canonical-v4",
+        "kind": "login",
+        "accountId": "acc0000000001",
+        "deviceId": "d6",
+        "role": "app",
+        "nonce": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "at": 1766580000000
+      },
+      "expect": {
+        "canonical": {
+          "utf8": "pod-v4-login\nacc0000000001\nd6\napp\nAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA\n1766580000000",
+          "utf8ByteLength": 91
+        }
+      },
+      "asserts": [
+        "canonical.prefix == \"pod-v4-login\\n\"",
+        "canonical.separatorCount == 5",
+        "canonical.endsWithNewline == false",
+        "canonical.includesCR == false"
+      ],
+      "notes": "v0.4 §9.1/§5：canonical 含 role（app），固定顺序 accountId→deviceId→role→nonce→at；UTF-8、单 LF 分隔、结尾不加换行、at 十进制无前导零。"
+    },
+    {
+      "name": "canonical-login-harness-role",
+      "tags": [
+        "P1",
+        "vector",
+        "auth"
+      ],
+      "vector": {
+        "algorithm": "canonical-v4",
+        "kind": "login",
+        "accountId": "acc0000000001",
+        "deviceId": "d6",
+        "role": "harness",
+        "nonce": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "at": 1766580000000
+      },
+      "expect": {
+        "canonical": {
+          "utf8": "pod-v4-login\nacc0000000001\nd6\nharness\nAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA\n1766580000000",
+          "utf8ByteLength": 95
+        }
+      },
+      "asserts": [
+        "canonical.utf8 != \"pod-v4-login\\nacc0000000001\\nd6\\napp\\nAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA\\n1766580000000\""
+      ],
+      "notes": "role 入签名防跨角色复用（v0.4 §5）：同一 (accountId, deviceId, nonce, at) 下 harness canonical 与 app 不同，签名不可互换。"
+    },
+    {
+      "name": "canonical-login-sign-and-verify",
+      "tags": [
+        "P1",
+        "vector",
+        "auth"
+      ],
+      "vector": {
+        "algorithm": "ed25519",
+        "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "messageUtf8": "pod-v4-login\nacc0000000001\nd6\napp\nAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA\n1766580000000",
+        "signatureBase64url": "19Fp8DF3WsG-q5UAXS7totkP1bFhqhun0rQWGfUywU190BFtDnHIEAc8gBMeyb4FP-CMjDd9RS4rpy7k5B1hBw"
+      },
+      "expect": {
+        "verify": {
+          "valid": true,
+          "pubkeyBase64url": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+        },
+        "signatureHex": "d7d169f031775ac1beab95005d2eeda2d90fd5b161aa1ba7d2b41619f532c14d7dd0116d0e71c810073c80131ec9be053fe08c8c377d452e2ba72ee4e41d6107"
+      },
+      "notes": "固定签名由公开测试 seed 现算并锁定；实现重建 canonical 后验签必须通过（服务端用自己保存的 nonce/at）。"
+    },
+    {
+      "name": "canonical-login-verify-fail-after-one-byte-change",
+      "tags": [
+        "P1",
+        "vector",
+        "auth",
+        "negative"
+      ],
+      "vector": {
+        "algorithm": "ed25519",
+        "pubkeyBase64url": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+        "messageUtf8": "pod-v4-login\nacc0000000001\nd6\napp\nAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA\n1766580000000",
+        "signatureBase64url": "1tFp8DF3WsG-q5UAXS7totkP1bFhqhun0rQWGfUywU190BFtDnHIEAc8gBMeyb4FP-CMjDd9RS4rpy7k5B1hBw",
+        "signatureMutation": "base64url 首字节翻转 1 bit（仍为 64 字节合法签名）"
+      },
+      "expect": {
+        "verify": {
+          "valid": false
+        },
+        "clientExpect": {
+          "status": 401,
+          "code": "invalid_credentials",
+          "note": "结构合法但验签失败 → 401 invalid_credentials；该 nonce 同时被消费"
+        }
+      },
+      "notes": "改一字节失败路：签名结构仍合法（86 字符/64 字节），因此不得返回 400 invalid_signature（v0.4 §9.3：验签失败统一 401 invalid_credentials）。"
+    },
+    {
+      "name": "canonical-login-verify-fail-after-message-byte-change",
+      "tags": [
+        "P1",
+        "vector",
+        "auth",
+        "negative"
+      ],
+      "vector": {
+        "algorithm": "ed25519",
+        "pubkeyBase64url": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+        "messageUtf8": "pod-v4-login\nacc0000000001\nd6\napp\nAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA\n176658000000B",
+        "messageMutation": "at 末位 0→1（仅改 1 字节）",
+        "signatureBase64url": "19Fp8DF3WsG-q5UAXS7totkP1bFhqhun0rQWGfUywU190BFtDnHIEAc8gBMeyb4FP-CMjDd9RS4rpy7k5B1hBw"
+      },
+      "expect": {
+        "verify": {
+          "valid": false
+        },
+        "clientExpect": {
+          "status": 401,
+          "code": "invalid_credentials"
+        }
+      },
+      "notes": "服务端用自己保存的 nonce/at 重建 canonical，不采信请求体拼接（v0.4 §5）；客户端改任一字段都无法重现服务端明文。"
+    },
+    {
+      "name": "canonical-password-login-exact-bytes",
+      "tags": [
+        "P1",
+        "vector",
+        "auth",
+        "password-login"
+      ],
+      "vector": {
+        "algorithm": "canonical-v4",
+        "kind": "password-login",
+        "accountId": "acc0000000001",
+        "deviceId": "d6",
+        "nonce": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "at": 1766580000000
+      },
+      "expect": {
+        "canonical": {
+          "utf8": "pod-v4-password-login\nacc0000000001\nd6\napp\nAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA\n1766580000000",
+          "utf8ByteLength": 100
+        }
+      },
+      "asserts": [
+        "canonical.prefix == \"pod-v4-password-login\\n\"",
+        "canonical.separatorCount == 5"
+      ],
+      "notes": "v0.4 §5：密码登录域与自动登录域分离，canonical = pod-v4-password-login\\n<accountId>\\n<deviceId>\\napp\\n<nonce>\\n<at>（role 固定 app）。"
+    },
+    {
+      "name": "canonical-recovery-proof-exact-bytes",
+      "tags": [
+        "P1",
+        "vector",
+        "auth",
+        "recovery"
+      ],
+      "vector": {
+        "algorithm": "canonical-v4",
+        "kind": "recovery-proof",
+        "recoveryPubkey": "JnjAsAFZfVs1OegbxtQvMuaZxf66HN5XvQuVeDw0Fq4",
+        "at": 1766580000000
+      },
+      "expect": {
+        "canonical": {
+          "utf8": "pod-v4-recovery-proof\nJnjAsAFZfVs1OegbxtQvMuaZxf66HN5XvQuVeDw0Fq4\n1766580000000",
+          "utf8ByteLength": 79
+        }
+      },
+      "asserts": [
+        "canonical.prefix == \"pod-v4-recovery-proof\\n\"",
+        "canonical.separatorCount == 2"
+      ],
+      "notes": "v0.4 §3.2：注册只上送恢复公钥 + 持有证明；canonical = pod-v4-recovery-proof\\n<recoveryPubkey>\\n<at>，服务端按 ±120s 校验 at。"
+    },
+    {
+      "name": "canonical-device-request-roles-order",
+      "tags": [
+        "P1",
+        "vector",
+        "auth",
+        "device-request"
+      ],
+      "vector": {
+        "algorithm": "canonical-v4",
+        "kind": "device-request",
+        "accountId": "acc0000000001",
+        "roles": [
+          "harness",
+          "app"
+        ],
+        "newDevicePubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+        "at": 1766580000000
+      },
+      "expect": {
+        "canonical": {
+          "utf8": "pod-v4-device-request\nacc0000000001\napp,harness\nPUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw\n1766580000000",
+          "utf8ByteLength": 105
+        }
+      },
+      "asserts": [
+        "canonical.prefix == \"pod-v4-device-request\\n\"",
+        "canonical.separatorCount == 4"
+      ],
+      "notes": "v0.4 §6.1/H2：roles 固定字典序逗号串（app < harness）；输入顺序 [harness, app] 与 [app, harness] 必须得到同一 canonical 前缀段 app,harness。"
+    },
+    {
+      "name": "canonical-approve-device-exact-bytes",
+      "tags": [
+        "P1",
+        "vector",
+        "auth",
+        "device-request"
+      ],
+      "vector": {
+        "algorithm": "canonical-v4",
+        "kind": "approve-device",
+        "accountId": "acc0000000001",
+        "requestId": "dr1",
+        "newDevicePubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+        "fingerprint": "39f713d0a644253f",
+        "roles": [
+          "app",
+          "harness"
+        ],
+        "at": 1766580000000
+      },
+      "expect": {
+        "canonical": {
+          "utf8": "pod-v4-approve-device\nacc0000000001\ndr1\nPUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw\n39f713d0a644253f\napp,harness\n1766580000000",
+          "utf8ByteLength": 126
+        }
+      },
+      "asserts": [
+        "canonical.prefix == \"pod-v4-approve-device\\n\"",
+        "canonical.separatorCount == 6"
+      ],
+      "notes": "v0.4 §6.4：老设备批准 canonical 绑定 requestId/newDevicePubkey/fingerprint/roles；服务端从存储 request 重建，不采信 body。"
+    },
+    {
+      "name": "canonical-recover-exact-bytes",
+      "tags": [
+        "P1",
+        "vector",
+        "auth",
+        "recover"
+      ],
+      "vector": {
+        "algorithm": "canonical-v4",
+        "kind": "recover",
+        "accountId": "acc0000000001",
+        "newDevicePubkey": "JnjAsAFZfVs1OegbxtQvMuaZxf66HN5XvQuVeDw0Fq4",
+        "newRecoveryPubkey": "CnJgNzbSgb3njbF9dC9chCkdw0FMyvU57e_MbDpggtg",
+        "newPasswordHash": "310b9865fd0288002c82f41817f59ebe99e00458ac46fb3eb4dc479828f27017",
+        "nonce": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "at": 1766580000000
+      },
+      "expect": {
+        "canonical": {
+          "utf8": "pod-v4-recover\nacc0000000001\nJnjAsAFZfVs1OegbxtQvMuaZxf66HN5XvQuVeDw0Fq4\nCnJgNzbSgb3njbF9dC9chCkdw0FMyvU57e_MbDpggtg\n310b9865fd0288002c82f41817f59ebe99e00458ac46fb3eb4dc479828f27017\nAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA\n1766580000000",
+          "utf8ByteLength": 239
+        }
+      },
+      "asserts": [
+        "canonical.prefix == \"pod-v4-recover\\n\"",
+        "canonical.separatorCount == 6",
+        "canonical.endsWithNewline == false"
+      ],
+      "notes": "v0.4 §3.3：找回 canonical = pod-v4-recover\\n<accountId>\\n<newDevicePubkey>\\n<newRecoveryPubkey>\\n<newPasswordHash>\\n<nonce>\\n<at>；newPasswordHash = SHA-256(UTF-8 原样 newPassword) 小写 hex。"
+    },
+    {
+      "name": "canonical-trailing-and-crlf-are-invalid",
+      "tags": [
+        "P1",
+        "vector",
+        "auth",
+        "negative"
+      ],
+      "vector": {
+        "algorithm": "canonical-string",
+        "specUtf8": "pod-v4-login\nacc0000000001\nd6\napp\nAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA\n1766580000000",
+        "candidates": [
+          "{spec}\\n",
+          "{spec}\\r\\n",
+          "{spec}\\u0020",
+          "pod-v4-login\\r\\nacc0000000001\\r\\nd6\\r\\napp\\r\\nAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA\\r\\n1766580000000"
+        ]
+      },
+      "expect": {
+        "candidateEqualsSpec": [
+          false,
+          false,
+          false,
+          false
+        ]
+      },
+      "notes": "验证实现不得 trim/补换行/用 CRLF；四种变形均不得与冻结 canonical 等值。"
+    },
+    {
+      "name": "signature-format-illegal-is-400",
+      "tags": [
+        "P1",
+        "vector",
+        "auth",
+        "negative"
+      ],
+      "vector": {
+        "algorithm": "format",
+        "signatureCandidates": [
+          "",
+          "not-base64url!!",
+          "19Fp8DF3WsG-q5UAXS7totkP1bFhqhun0rQWGfUywU190BFtDnHIEAc8gBMeyb4FP-CMjDd9RS4rpy7k5B1hBw==",
+          "19Fp8DF3WsG-q5UAXS7totkP1bFhqhun0rQWGfUywU190BFtDnHIEAc8gBMeyb4FP-CMjDd9RS4rpy7k5B1hB"
+        ],
+        "signatureCandidatesNote": "依次：空 / 非 base64url / 带填充 / 63 字节（截断 1 字符）"
+      },
+      "expect": {
+        "formatValid": [
+          false,
+          false,
+          false,
+          false
+        ],
+        "clientExpect": {
+          "status": 400,
+          "code": "invalid_signature"
+        }
+      },
+      "notes": "结构不合法 → 400 invalid_signature；与验签失败的 401 invalid_credentials 严格区分（v0.4 §9.3）。"
+    }
+  ],
+  "materials": {
+    "rfc8032Test1": {
+      "purpose": "acc0000000001/d6 设备主测试向量；登录/密码登录/批准签名均用此密钥对",
+      "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+      "pubkeyBase64url": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+      "pubkeyHex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "fingerprint": "21fe31dfa154a261",
+      "publicVector": true
+    },
+    "rfc8032Test2": {
+      "purpose": "auth/02 新设备 pending 的 app 设备（批准后）与矩阵用例",
+      "seedHex": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+      "pubkeyBase64url": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+      "pubkeyHex": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+      "fingerprint": "39f713d0a644253f",
+      "publicVector": true
+    },
+    "rfc8032Test3": {
+      "purpose": "harness 桥接设备（用户批准路径，v0.4 §10.1）",
+      "seedHex": "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+      "pubkeyBase64url": "_FHNjmIYoaONpH7QAjDwWAgW7RO6MwOsXeuRFUiQgCU",
+      "pubkeyHex": "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+      "fingerprint": "dac073e0123bdea5",
+      "publicVector": true
+    },
+    "recoveryTestA": {
+      "purpose": "acc0000000001 旧恢复密钥；签名 pod-v4-recover 的 ed25519 seed 为 HKDF 派生值",
+      "seedUtf8": "rhw7523ykntr8rd9ynsw21jnf8",
+      "seedHex": "21a03676aefc600fafa55932c2ae1b8ad77ef670e52a9b6025030f208f9a8da5",
+      "pubkeyBase64url": "JnjAsAFZfVs1OegbxtQvMuaZxf66HN5XvQuVeDw0Fq4",
+      "pubkeyHex": "2678c0b001597d5b3539e81bc6d42f32e699c5feba1cde57bd0b95783c3416ae",
+      "fingerprint": "dc256954c90eaee8",
+      "publicVector": true
+    },
+    "recoveryTestB": {
+      "purpose": "acc0000000001 找回后的新恢复密钥（旧种子立即失效）",
+      "seedUtf8": "kmyvedqkqtjhrgq54vpvwqpvv0",
+      "seedHex": "4ea17fedef1085e4201ca2c9dd363802fc10f88e6ed73b628f6ec40152959d7b",
+      "pubkeyBase64url": "CnJgNzbSgb3njbF9dC9chCkdw0FMyvU57e_MbDpggtg",
+      "pubkeyHex": "0a72603736d281bde78db17d742f5c84291dc3414ccaf539edefcc6c3a6082d8",
+      "fingerprint": "19b67f15eea819bd",
+      "publicVector": true
+    },
+    "canonicalLogin": {
+      "accountId": "acc0000000001",
+      "deviceId": "d6",
+      "role": "app",
+      "nonce": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+      "at": 1766580000000,
+      "canonicalUtf8": "pod-v4-login\nacc0000000001\nd6\napp\nAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA\n1766580000000",
+      "utf8ByteLength": 91,
+      "signatureBase64url": "19Fp8DF3WsG-q5UAXS7totkP1bFhqhun0rQWGfUywU190BFtDnHIEAc8gBMeyb4FP-CMjDd9RS4rpy7k5B1hBw",
+      "signatureHex": "d7d169f031775ac1beab95005d2eeda2d90fd5b161aa1ba7d2b41619f532c14d7dd0116d0e71c810073c80131ec9be053fe08c8c377d452e2ba72ee4e41d6107",
+      "signingNote": "signature = ed25519(seed, UTF-8(canonicalUtf8))，base64url 无填充（64 字节 → 86 字符）；role 参与 canonical（v0.4 §5）。"
+    }
+  }
+}

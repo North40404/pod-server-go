@@ -1,0 +1,1412 @@
+{
+  "kind": "pack",
+  "pack": "drive/01-list-folders-files",
+  "fixturesVersion": "4.4.1",
+  "protocol": 4,
+  "phase": "P1",
+  "given": ["seed/base"],
+  "precondition": {
+    "load": "seed/base.json",
+    "config": {
+      "files.driveQuotaBytes": 1073741824,
+      "files.driveFileMaxBytes": 104857600,
+      "files.driveListLimitDefault": 50,
+      "files.driveListLimitMax": 200
+    },
+    "note": "seed 无网盘数据，acc0000000001 网盘从空开始；id 非固定，用 capture 串联。响应字节用 expectBodySha256 断言（草案 §12）。"
+  },
+  "description": "网盘（草案 §9.3 / 06 §5）：列表（根/子层、folders 全量不分页带 fileCount、files 游标分页、q 全盘搜索忽略 folder、usage、nextCursor）→ 文件夹 CRUD（建/改名/移动防环/删除 mode=move|purge）→ 文件上传/改名/移动/下载/删除 → 聊天附件 import（复制新 id、源生命周期不变）→ 游标域绑定与 400/404/413。",
+  "driveContract": {
+    "listEndpoint": "GET /drive?folder&q&cursor&limit",
+    "root": "folder 空串 = 根；响应 folder=null",
+    "folders": "当前层全部、fileCount 不分页",
+    "filesOrder": "createdAt desc, id desc",
+    "limit": { "default": 50, "max": 200 },
+    "cursor": "不透明 base64url，绑定 owner+folder+q+排序键；跨查询/不可解码 → 400 invalid_cursor",
+    "q": "非空 = 全盘按文件名搜索（忽略 folder，folders 返回空）；%/_/\\ 字面匹配",
+    "folderNames": "1–100 字符",
+    "fileNames": "清洗后 ≤200 字符",
+    "deleteFolderModes": ["move", "purge"],
+    "importCopiesBytes": true,
+    "importSourceLifecycleUnchanged": true
+  },
+  "cases": [
+    {
+      "name": "drive-list-empty-root",
+      "tags": ["P1", "drive", "list"],
+      "request": {
+        "method": "GET",
+        "path": "/drive",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "folder": null,
+          "folders": [],
+          "files": [],
+          "usage": {
+            "usedBytes": 0,
+            "quotaBytes": 1073741824,
+            "fileCount": 0
+          },
+          "nextCursor": null
+        },
+        "jsonKeys": {
+          "required": ["ok", "folder", "folders", "files", "usage", "nextCursor"],
+          "optional": []
+        }
+      },
+      "asserts": [
+        "json.folders.length == 0",
+        "json.files.length == 0"
+      ],
+      "notes": "空网盘根列表：folder=null（根）、folders/files 空数组、usage 实时、nextCursor=null 表示结束。"
+    },
+    {
+      "name": "drive-create-folder-root",
+      "tags": ["P1", "drive", "folders"],
+      "request": {
+        "method": "POST",
+        "path": "/drive/folders",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "name": "reports"
+        }
+      },
+      "capture": {
+        "folderId": "json.folder.id"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "folder": {
+            "name": "reports",
+            "parentId": null
+          }
+        }
+      },
+      "asserts": [
+        "has(json.folder.id)",
+        "json.folder.createdAt >= $now-5000 && json.folder.createdAt <= $now+5000"
+      ],
+      "notes": "建根文件夹成功 200（草案 §10：成功默认 200，仅 /auth/register 与 POST /conversations 例外；06 §5.4 的「201/200」二义以草案为准）。文件名/夹名不唯一，可同名。"
+    },
+    {
+      "name": "drive-create-folder-parent-missing-404",
+      "tags": ["P1", "drive", "folders", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/drive/folders",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "name": "orphan",
+          "parentId": "00000000000000000000000000000000"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        },
+        "details": {
+          "resource": "folder"
+        }
+      },
+      "notes": "父文件夹不存在 → 404 not_found + details.resource=folder（路径 id 非法/非本人同样 404，不 500）。"
+    },
+    {
+      "name": "drive-create-folder-empty-name-400",
+      "tags": ["P1", "drive", "folders", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/drive/folders",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "name": ""
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_request"
+        }
+      },
+      "asserts": [
+        "has(json.details.field)"
+      ],
+      "notes": "文件夹名 1–100 字符（06 §6.1）：空名 → 400 invalid_request；文件域参数/字段错误统一 invalid_request（草案 §1.6），details.field 取值未冻结只断言存在。"
+    },
+    {
+      "name": "drive-create-folder-name-too-long-400",
+      "tags": ["P1", "drive", "folders", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/drive/folders",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_request"
+        }
+      },
+      "asserts": [
+        "has(json.details.field)"
+      ],
+      "notes": "101 字符（>100 上限）→ 400 invalid_request；上限为服务端可配置常量，客户端预校验只影响体验。"
+    },
+    {
+      "name": "drive-create-subfolder",
+      "tags": ["P1", "drive", "folders"],
+      "request": {
+        "method": "POST",
+        "path": "/drive/folders",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "name": "2026",
+          "parentId": "${folderId}"
+        }
+      },
+      "capture": {
+        "subFolderId": "json.folder.id"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "folder": {
+            "name": "2026",
+            "parentId": "${folderId}"
+          }
+        }
+      },
+      "notes": "嵌套文件夹：模型支持任意层级（UI R1 可只暴露单层），parentId 回显父 id。"
+    },
+    {
+      "name": "drive-upload-file-root",
+      "tags": ["P1", "drive", "files", "upload"],
+      "request": {
+        "method": "POST",
+        "path": "/drive/files",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "notes.txt",
+          "Content-Length": "44"
+        },
+        "bodyBase64": "UG9kIHY0IGRyaXZlIGZpeHR1cmU6IG5vdGVzIGZvciBQMSBiYXRjaCAyLgo="
+      },
+      "capture": {
+        "rootFileId": "json.file.id"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "file": {
+            "name": "notes.txt",
+            "mime": "text/plain; charset=utf-8",
+            "size": 44,
+            "folderId": null,
+            "uploader": {
+              "kind": "account",
+              "id": "acc0000000001"
+            },
+            "uploaderRole": "app"
+          },
+          "usage": {
+            "usedBytes": 44,
+            "fileCount": 1
+          }
+        }
+      },
+      "asserts": [
+        "json.file.id =~ /^[0-9a-f]{32}$/",
+        "json.file.createdAt >= $now-5000 && json.file.createdAt <= $now+5000",
+        "json.file.createdAt == json.file.updatedAt"
+      ],
+      "notes": "网盘上传裸字节 + X-File-Name 必填 + Content-Length 必填；app 上传 uploader=账号、uploaderRole=app；file.createdAt=updatedAt 初始相同。"
+    },
+    {
+      "name": "drive-upload-file-in-folder",
+      "tags": ["P1", "drive", "files", "upload"],
+      "request": {
+        "method": "POST",
+        "path": "/drive/files",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "%E5%AD%A3%E5%BA%A6%E6%8A%A5%E5%91%8A.pdf",
+          "X-Folder-Id": "${folderId}",
+          "Content-Length": "113"
+        },
+        "bodyBase64": "JVBERi0xLjQKJSBwb2QtdjQgZHJpdmUgZml4dHVyZQozIDAgb2JqCjw8IC9UeXBlIC9NZXRhZGF0YSAvU3VidHlwZSAvWE1MID4+CnN0cmVhbQo8cG9kLz4KZW5kc3RyZWFtCmVuZG9iagolJUVPRgo="
+      },
+      "capture": {
+        "folderFileId": "json.file.id"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "file": {
+            "name": "季度报告.pdf",
+            "mime": "application/pdf",
+            "size": 113,
+            "folderId": "${folderId}"
+          },
+          "usage": {
+            "usedBytes": 157,
+            "fileCount": 2
+          }
+        }
+      },
+      "notes": "X-Folder-Id 指定自己的文件夹；X-File-Name percent-encoded 解码一次；usage 为网盘实时用量。"
+    },
+    {
+      "name": "drive-upload-missing-name-400",
+      "tags": ["P1", "drive", "files", "upload", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/drive/files",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "Content-Length": "3"
+        },
+        "bodyBase64": "AAEC"
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_request"
+        },
+        "details": {
+          "reason": "missing_file_name"
+        }
+      },
+      "asserts": [
+        "has(json.details.field)"
+      ],
+      "notes": "网盘上传与聊天附件同一套头规则：缺 X-File-Name → 400 invalid_request + reason=missing_file_name（06 §3.4）。"
+    },
+    {
+      "name": "drive-upload-folder-not-mine-404",
+      "tags": ["P1", "drive", "files", "upload", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/drive/files",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "x.bin",
+          "X-Folder-Id": "00000000000000000000000000000000",
+          "Content-Length": "3"
+        },
+        "bodyBase64": "AAEC"
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        },
+        "details": {
+          "resource": "folder"
+        }
+      },
+      "notes": "X-Folder-Id 必须是自己账号的文件夹，否则 404 not_found（resource=folder）。"
+    },
+    {
+      "name": "drive-list-root-after-uploads",
+      "tags": ["P1", "drive", "list"],
+      "request": {
+        "method": "GET",
+        "path": "/drive",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "folder": null,
+          "folders": [
+            {
+              "id": "${folderId}",
+              "name": "reports",
+              "parentId": null,
+              "fileCount": 1
+            }
+          ],
+          "files": [
+            {
+              "id": "${rootFileId}",
+              "name": "notes.txt",
+              "folderId": null
+            }
+          ],
+          "usage": {
+            "usedBytes": 157,
+            "fileCount": 2
+          },
+          "nextCursor": null
+        }
+      },
+      "asserts": [
+        "json.folders.length == 1",
+        "json.files.length == 1"
+      ],
+      "notes": "根列表：folders 当前层全量（带 fileCount=直属文件数，不含嵌套子层），files 只含 folderId=null 的文件。"
+    },
+    {
+      "name": "drive-list-folder",
+      "tags": ["P1", "drive", "list"],
+      "request": {
+        "method": "GET",
+        "path": "/drive?folder=${folderId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "folder": {
+            "id": "${folderId}",
+            "name": "reports",
+            "parentId": null
+          },
+          "folders": [
+            {
+              "id": "${subFolderId}",
+              "name": "2026",
+              "parentId": "${folderId}"
+            }
+          ],
+          "files": [
+            {
+              "id": "${folderFileId}",
+              "name": "季度报告.pdf",
+              "mime": "application/pdf",
+              "size": 113,
+              "folderId": "${folderId}"
+            }
+          ]
+        }
+      },
+      "asserts": [
+        "json.folders.length == 1",
+        "json.files.length == 1",
+        "json.nextCursor == null"
+      ],
+      "notes": "指定 folder：响应 folder 为该文件夹对象；folders/files 只为当前层内容（files 仍按 createdAt desc,id desc 游标分页）。"
+    },
+    {
+      "name": "drive-list-folder-missing-404",
+      "tags": ["P1", "drive", "list", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/drive?folder=00000000000000000000000000000000",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        },
+        "details": {
+          "resource": "folder"
+        }
+      },
+      "notes": "folder 指定但不存在 → 404 not_found（resource=folder）；q 模式下不校验 folder。"
+    },
+    {
+      "name": "drive-search-q-ignores-folder",
+      "tags": ["P1", "drive", "list", "search"],
+      "request": {
+        "method": "GET",
+        "path": "/drive?folder=${folderId}&q=notes",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "folder": null,
+          "folders": [],
+          "files": [
+            {
+              "id": "${rootFileId}",
+              "name": "notes.txt",
+              "folderId": null
+            }
+          ]
+        }
+      },
+      "asserts": [
+        "json.folders.length == 0",
+        "json.files.length == 1"
+      ],
+      "notes": "q 非空 = 全盘按文件名搜索：忽略 folder 参数（即使传了 reports 也返回根下的 notes.txt），folders 返回空。"
+    },
+    {
+      "name": "drive-search-q-escapes-wildcards",
+      "tags": ["P1", "drive", "list", "search"],
+      "request": {
+        "method": "GET",
+        "path": "/drive?q=%25",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "folder": null,
+          "folders": [],
+          "files": [],
+          "nextCursor": null
+        }
+      },
+      "notes": "q 为字面匹配（%/_/\\ 转义后 LIKE...ESCAPE），q=\"%\" 不是万用符 → 0 条；不做全文/正则搜索。"
+    },
+    {
+      "name": "drive-upload-page-file-1",
+      "tags": ["P1", "drive", "files", "upload", "pagination"],
+      "request": {
+        "method": "POST",
+        "path": "/drive/files",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "page-1.txt",
+          "Content-Length": "17"
+        },
+        "bodyBase64": "ZHJpdmUgcGFnZSBmaWxlIDE="
+      },
+      "capture": {
+        "pageFile1": "json.file.id"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "file": {
+            "name": "page-1.txt",
+            "size": 17
+          }
+        }
+      },
+      "notes": "分页素材：根下再放 3 个文件（page-1/2/3.txt，各 17B），根文件总数达 4 个。"
+    },
+    {
+      "name": "drive-upload-page-file-2",
+      "tags": ["P1", "drive", "files", "upload", "pagination"],
+      "request": {
+        "method": "POST",
+        "path": "/drive/files",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "page-2.txt",
+          "Content-Length": "17"
+        },
+        "bodyBase64": "ZHJpdmUgcGFnZSBmaWxlIDI="
+      },
+      "capture": {
+        "pageFile2": "json.file.id"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "file": {
+            "name": "page-2.txt",
+            "size": 17
+          }
+        }
+      }
+    },
+    {
+      "name": "drive-upload-page-file-3",
+      "tags": ["P1", "drive", "files", "upload", "pagination"],
+      "request": {
+        "method": "POST",
+        "path": "/drive/files",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "page-3.txt",
+          "Content-Length": "17"
+        },
+        "bodyBase64": "ZHJpdmUgcGFnZSBmaWxlIDM="
+      },
+      "capture": {
+        "pageFile3": "json.file.id"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "file": {
+            "name": "page-3.txt",
+            "size": 17
+          }
+        }
+      }
+    },
+    {
+      "name": "drive-pagination-page1",
+      "tags": ["P1", "drive", "list", "pagination"],
+      "request": {
+        "method": "GET",
+        "path": "/drive?limit=2",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "capture": {
+        "driveCursor": "json.nextCursor"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "folder": null
+        }
+      },
+      "asserts": [
+        "json.files.length == 2",
+        "json.folders.length == 1",
+        "json.files[0].id != json.files[1].id",
+        "has(json.nextCursor)"
+      ],
+      "notes": "limit=2 首页：files 2 条、folders 不受 limit 影响仍全量；nextCursor 非 null（只断言存在，其不透明值由下一 case 使用）。排序 createdAt desc, id desc；固定测试时钟下 createdAt 相同，故以 id desc 决胜 → 无重复由 harness 校验两页 id 集合不相交。"
+    },
+    {
+      "name": "drive-pagination-page2",
+      "tags": ["P1", "drive", "list", "pagination"],
+      "request": {
+        "method": "GET",
+        "path": "/drive?limit=2&cursor=${driveCursor}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "folder": null,
+          "nextCursor": null
+        }
+      },
+      "asserts": [
+        "json.files.length == 2"
+      ],
+      "notes": "第二页：根下共 4 个文件（notes.txt + page-1/2/3.txt），limit=2 → 恰好第 2 页 2 条且 nextCursor=null；两页合计 4 条、无重复无遗漏（harness 校验 id 集合）。"
+    },
+    {
+      "name": "drive-invalid-cursor-400",
+      "tags": ["P1", "drive", "list", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/drive?cursor=not-a-valid-cursor",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_cursor"
+        }
+      },
+      "notes": "游标不可解码 → 400 invalid_cursor；客户端必须丢弃游标从第一页重查。"
+    },
+    {
+      "name": "drive-cursor-scope-mismatch-400",
+      "tags": ["P1", "drive", "list", "negative", "cursor"],
+      "request": {
+        "method": "GET",
+        "path": "/drive?folder=${folderId}&cursor=${driveCursor}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_cursor"
+        },
+        "details": {
+          "reason": "cursor_scope_mismatch"
+        }
+      },
+      "notes": "游标绑定查询域（owner+folder+q+排序键）：拿根查询的游标换 folder 复用 → 400 invalid_cursor + reason=cursor_scope_mismatch（改动 4）。"
+    },
+    {
+      "name": "drive-invalid-limit-400",
+      "tags": ["P1", "drive", "list", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/drive?limit=0",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_limit"
+        }
+      },
+      "notes": "limit 默认 50、上限 200，非法 → 400 invalid_limit（草案 §1.5 分页行）；06 §5.2 写作 invalid_request 属分册未回填，以草案为准（README §9 待补项）。"
+    },
+    {
+      "name": "drive-rename-file",
+      "tags": ["P1", "drive", "files"],
+      "request": {
+        "method": "PATCH",
+        "path": "/drive/files/${rootFileId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "name": "notes-v2.txt"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "file": {
+            "id": "${rootFileId}",
+            "name": "notes-v2.txt",
+            "mime": "text/plain; charset=utf-8",
+            "size": 44
+          }
+        }
+      },
+      "asserts": [
+        "json.file.updatedAt >= json.file.createdAt"
+      ],
+      "notes": "PATCH 只处理显式字段（name 改名）；改名走文件名清洗与长度规则；size/mime 不因改名变化。"
+    },
+    {
+      "name": "drive-move-file-to-folder",
+      "tags": ["P1", "drive", "files"],
+      "request": {
+        "method": "PATCH",
+        "path": "/drive/files/${rootFileId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "folderId": "${folderId}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "file": {
+            "id": "${rootFileId}",
+            "folderId": "${folderId}"
+          }
+        }
+      },
+      "notes": "移动文件到自己的文件夹；移动只改 folderId，不改内容/配额。"
+    },
+    {
+      "name": "drive-move-file-back-to-root",
+      "tags": ["P1", "drive", "files"],
+      "request": {
+        "method": "PATCH",
+        "path": "/drive/files/${rootFileId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "folderId": null
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "file": {
+            "id": "${rootFileId}",
+            "folderId": null
+          }
+        }
+      },
+      "notes": "folderId:null = 移回根；与「字段缺省＝不改」区分（只更新显式字段）。"
+    },
+    {
+      "name": "drive-move-file-folder-missing-404",
+      "tags": ["P1", "drive", "files", "negative"],
+      "request": {
+        "method": "PATCH",
+        "path": "/drive/files/${rootFileId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "folderId": "00000000000000000000000000000000"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        },
+        "details": {
+          "resource": "folder"
+        }
+      },
+      "notes": "移动到不存在的文件夹 → 404 not_found（resource=folder）；文件本身不变。"
+    },
+    {
+      "name": "drive-rename-folder",
+      "tags": ["P1", "drive", "folders"],
+      "request": {
+        "method": "PATCH",
+        "path": "/drive/folders/${subFolderId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "name": "2026-q4"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "folder": {
+            "id": "${subFolderId}",
+            "name": "2026-q4",
+            "parentId": "${folderId}"
+          }
+        }
+      },
+      "notes": "文件夹改名：只更新显式字段，parentId 保持。"
+    },
+    {
+      "name": "drive-move-folder-into-itself-400",
+      "tags": ["P1", "drive", "folders", "negative"],
+      "request": {
+        "method": "PATCH",
+        "path": "/drive/folders/${folderId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "parentId": "${folderId}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_request"
+        },
+        "details": {
+          "reason": "folder_cycle"
+        }
+      },
+      "notes": "移动到自身 → 400 invalid_request + reason=folder_cycle（父链防环，应用层校验）。"
+    },
+    {
+      "name": "drive-move-folder-into-descendant-400",
+      "tags": ["P1", "drive", "folders", "negative"],
+      "request": {
+        "method": "PATCH",
+        "path": "/drive/folders/${folderId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "parentId": "${subFolderId}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_request"
+        },
+        "details": {
+          "reason": "folder_cycle"
+        }
+      },
+      "notes": "移动到自己的子孙（reports→2026-q4）同样成环 → 400 invalid_request + reason=folder_cycle。"
+    },
+    {
+      "name": "drive-delete-folder-invalid-mode-400",
+      "tags": ["P1", "drive", "folders", "negative"],
+      "request": {
+        "method": "DELETE",
+        "path": "/drive/folders/${folderId}?mode=hard",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_request"
+        }
+      },
+      "asserts": [
+        "has(json.details.reason)"
+      ],
+      "notes": "mode 只允许 move（默认）|purge，其它 → 400 invalid_request；失败不得删除文件夹（后续 case 仍使用 ${folderId}）。"
+    },
+    {
+      "name": "drive-delete-folder-mode-move",
+      "tags": ["P1", "drive", "folders", "delete"],
+      "request": {
+        "method": "DELETE",
+        "path": "/drive/folders/${subFolderId}?mode=move",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "id": "${subFolderId}",
+          "mode": "move",
+          "movedFiles": 0,
+          "deletedFiles": 0
+        }
+      },
+      "asserts": [
+        "has(json.usage)"
+      ],
+      "notes": "mode=move（默认）：直属文件移根、子文件夹挂到被删目录的上级；本 case 的子文件夹为空 → counted 0/0；响应带最新 usage。"
+    },
+    {
+      "name": "drive-create-purge-folder",
+      "tags": ["P1", "drive", "folders"],
+      "request": {
+        "method": "POST",
+        "path": "/drive/folders",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "name": "tmp"
+        }
+      },
+      "capture": {
+        "purgeFolderId": "json.folder.id"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "folder": {
+            "name": "tmp",
+            "parentId": null
+          }
+        }
+      }
+    },
+    {
+      "name": "drive-upload-file-into-purge-folder",
+      "tags": ["P1", "drive", "files", "upload"],
+      "request": {
+        "method": "POST",
+        "path": "/drive/files",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "trash.txt",
+          "X-Folder-Id": "${purgeFolderId}",
+          "Content-Length": "3"
+        },
+        "bodyBase64": "AAEC"
+      },
+      "capture": {
+        "trashFileId": "json.file.id"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "file": {
+            "name": "trash.txt",
+            "size": 3,
+            "folderId": "${purgeFolderId}"
+          }
+        }
+      }
+    },
+    {
+      "name": "drive-delete-folder-purge",
+      "tags": ["P1", "drive", "folders", "delete"],
+      "request": {
+        "method": "DELETE",
+        "path": "/drive/folders/${purgeFolderId}?mode=purge",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "id": "${purgeFolderId}",
+          "mode": "purge",
+          "movedFiles": 0,
+          "deletedFiles": 1
+        }
+      },
+      "asserts": [
+        "has(json.usage)",
+        "json.deletedFiles == 1"
+      ],
+      "notes": "mode=purge 删除整棵子树及其文件：tmp 下 1 个文件 → deletedFiles=1、movedFiles=0；删除与字节回收由服务端事务/对账保证，usage 相应下降。"
+    },
+    {
+      "name": "drive-download-purged-file-404",
+      "tags": ["P1", "drive", "files", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/drive/files/${trashFileId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        },
+        "details": {
+          "resource": "drive_file"
+        }
+      },
+      "asserts": [
+        "json.details.reason =~ /^(deleted|missing)$/"
+      ],
+      "notes": "purge 后文件元数据与字节均删 → 404 not_found（resource=drive_file，reason 取 deleted/missing）。"
+    },
+    {
+      "name": "drive-upload-chat-attachment-for-import",
+      "tags": ["P1", "drive", "import", "attachments"],
+      "request": {
+        "method": "POST",
+        "path": "/attachments",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "import-source.txt",
+          "Content-Length": "44"
+        },
+        "bodyBase64": "UG9kIHY0IGRyaXZlIGZpeHR1cmU6IG5vdGVzIGZvciBQMSBiYXRjaCAyLgo="
+      },
+      "capture": {
+        "importSourceId": "json.file.id"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "file": {
+            "name": "import-source.txt",
+            "status": "pending",
+            "size": 44
+          }
+        }
+      },
+      "notes": "import 源：先上传一个聊天附件（pending 即可导入）。"
+    },
+    {
+      "name": "drive-import-chat-attachment",
+      "tags": ["P1", "drive", "import"],
+      "request": {
+        "method": "POST",
+        "path": "/drive/import",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "sourceAttachmentId": "${importSourceId}",
+          "folderId": "${folderId}"
+        }
+      },
+      "capture": {
+        "importedFileId": "json.file.id"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "file": {
+            "name": "import-source.txt",
+            "size": 44,
+            "mime": "text/plain; charset=utf-8",
+            "folderId": "${folderId}"
+          }
+        }
+      },
+      "asserts": [
+        "json.file.id != ${importSourceId}",
+        "json.file.id =~ /^[0-9a-f]{32}$/",
+        "json.usage.usedBytes == 252"
+      ],
+      "notes": "import 复制字节为新网盘 id（与聊天附件不共享命名空间）：file.id ≠ sourceAttachmentId、计入网盘配额（导入前 208 + 44 = 252）；不产生消息、不改源附件生命周期。"
+    },
+    {
+      "name": "drive-import-source-still-downloadable",
+      "tags": ["P1", "drive", "import", "attachments"],
+      "request": {
+        "method": "GET",
+        "path": "/attachments/${importSourceId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Content-Length": "44",
+          "Accept-Ranges": "none"
+        },
+        "expectBodySha256": "97c68f529a9a849aef0447eb0549e80e211e28307ecfb37044857e14613456bb"
+      },
+      "notes": "import 后源聊天附件仍为 pending 且可下载（生命周期不变）；字节是复制而非移动。"
+    },
+    {
+      "name": "drive-import-source-not-found-404",
+      "tags": ["P1", "drive", "import", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/drive/import",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "sourceAttachmentId": "00000000000000000000000000000000"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        },
+        "details": {
+          "resource": "attachment"
+        }
+      },
+      "notes": "源不存在（或已过期）→ 404 not_found + resource=attachment；import 不做跨账号复制。"
+    },
+    {
+      "name": "drive-upload-other-account-attachment-for-import",
+      "tags": ["P1", "drive", "import", "attachments"],
+      "request": {
+        "method": "POST",
+        "path": "/attachments",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}",
+          "X-File-Name": "acc0000000002-source.txt",
+          "Content-Length": "3"
+        },
+        "bodyBase64": "AAEC"
+      },
+      "capture": {
+        "importSource2Id": "json.file.id"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "file": {
+            "status": "pending"
+          }
+        }
+      }
+    },
+    {
+      "name": "drive-import-other-account-source-404",
+      "tags": ["P1", "drive", "import", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/drive/import",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "sourceAttachmentId": "${importSource2Id}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        },
+        "details": {
+          "resource": "attachment"
+        }
+      },
+      "notes": "源必须是「自己账号」的聊天附件：acc0000000001 导入 acc0000000002 的附件 → 404（不泄露跨账号资源存在性）。"
+    },
+    {
+      "name": "drive-download-file-owner",
+      "tags": ["P1", "drive", "files", "download"],
+      "request": {
+        "method": "GET",
+        "path": "/drive/files/${rootFileId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Content-Length": "44",
+          "Content-Disposition": "/^attachment; filename\\*=UTF-8''notes-v2\\.txt$/",
+          "Accept-Ranges": "none",
+          "Cache-Control": "private, no-store",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "expectBodySha256": "97c68f529a9a849aef0447eb0549e80e211e28307ecfb37044857e14613456bb"
+      },
+      "notes": "网盘文件下载头与聊天附件同口径（头鉴权、无 Range、nosniff、Content-Disposition RFC 5987）；改名后下载头用新名。"
+    },
+    {
+      "name": "drive-download-file-other-account-404",
+      "tags": ["P1", "drive", "files", "download", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/drive/files/${rootFileId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        },
+        "details": {
+          "resource": "drive_file"
+        }
+      },
+      "notes": "网盘默认只允许 token 自己的账号；跨账号 404（分享到会话的授权扩展见 06 §5.7，需消息引用关系，本 pack 单独由 attachments/drive 分享用例覆盖）。"
+    },
+    {
+      "name": "drive-download-invalid-id-404",
+      "tags": ["P1", "drive", "files", "download", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/drive/files/not-a-file-id",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        },
+        "details": {
+          "resource": "drive_file"
+        }
+      },
+      "notes": "路径 id 非法/不存在 → 404 not_found，不得 500。"
+    },
+    {
+      "name": "drive-delete-file",
+      "tags": ["P1", "drive", "files", "delete"],
+      "request": {
+        "method": "DELETE",
+        "path": "/drive/files/${importedFileId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "ok": true,
+          "id": "${importedFileId}"
+        }
+      },
+      "notes": "先删元数据后删字节并可对账；响应 {ok:true, id}。"
+    },
+    {
+      "name": "drive-delete-file-not-found-404",
+      "tags": ["P1", "drive", "files", "delete", "negative"],
+      "request": {
+        "method": "DELETE",
+        "path": "/drive/files/00000000000000000000000000000000",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        },
+        "details": {
+          "resource": "drive_file"
+        }
+      },
+      "notes": "删除不存在的网盘文件 → 404 not_found（幂等删除不返回 200）。"
+    },
+    {
+      "name": "drive-download-deleted-file-404",
+      "tags": ["P1", "drive", "files", "download", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/drive/files/${importedFileId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        },
+        "details": {
+          "resource": "drive_file"
+        }
+      },
+      "asserts": [
+        "json.details.reason =~ /^(deleted|missing)$/"
+      ],
+      "notes": "删除后下载 404；已分享到会话的旧消息保留 name/size/mime 快照、接收方再下载 404（R1 接受该悬空语义）。"
+    },
+    {
+      "name": "drive-usage-final",
+      "tags": ["P1", "drive", "usage"],
+      "request": {
+        "method": "GET",
+        "path": "/drive/usage",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "usage": {
+            "usedBytes": 208,
+            "quotaBytes": 1073741824,
+            "fileCount": 5
+          }
+        }
+      },
+      "asserts": [
+        "json.usage.usedBytes == 208"
+      ],
+      "notes": "终态：notes-v2.txt 44 + page-1/2/3.txt 51 + 季度报告.pdf 113 = 208 字节 / 5 个文件（trash.txt 随 purge 删除、importedFile 已 DELETE、tmp 文件夹已删）。网盘 usage 不含聊天附件。"
+    },
+    {
+      "name": "drive-upload-too-large-413",
+      "tags": ["P1", "drive", "files", "upload", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/drive/files",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "big.bin"
+        },
+        "bodySynthetic": {
+          "length": 104857601
+        }
+      },
+      "expect": {
+        "status": 413,
+        "ok": false,
+        "json": {
+          "code": "too_large"
+        },
+        "details": {
+          "limitBytes": 104857600
+        }
+      },
+      "notes": "网盘单文件上限 100 MiB：+1 字节 → 413 too_large + details.limitBytes（与配额 413 quota_exceeded 区分）。"
+    },
+    {
+      "name": "drive-upload-quota-exceeded-413",
+      "tags": ["P1", "drive", "files", "upload", "negative", "requiresTestHook"],
+      "setup": {
+        "action": "fillDriveQuota",
+        "accountId": "acc0000000001"
+      },
+      "request": {
+        "method": "POST",
+        "path": "/drive/files",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "quota.bin"
+        },
+        "bodySynthetic": {
+          "length": 104857600
+        }
+      },
+      "expect": {
+        "status": 413,
+        "ok": false,
+        "json": {
+          "code": "quota_exceeded"
+        },
+        "details": {
+          "scope": "drive",
+          "quotaBytes": 1073741824
+        }
+      },
+      "asserts": [
+        "has(json.details.usedBytes)"
+      ],
+      "notes": "单文件合法但账号网盘配额（1 GiB）已满 → 413 quota_exceeded + details.scope=drive/usedBytes/quotaBytes；判定顺序：单文件上限 → 账号配额。requiresTestHook：setup 填满网盘配额；不可执行时只按 status+code 静态对拍。"
+    }
+  ]
+}

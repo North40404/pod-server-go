@@ -1,0 +1,421 @@
+{
+  "kind": "pack",
+  "pack": "conversations/03-typing",
+  "fixturesVersion": "4.4.1",
+  "protocol": 4,
+  "phase": "P1",
+  "given": ["seed/base"],
+  "precondition": {
+    "load": "seed/base.json",
+    "note": "seed 后 c1(dm_user acc0000000001/acc0000000002) 与 c2(dm_agent acc0000000001/a1) 存在；acc0000000001 有 d1/d2 两个 app 设备与 h1 harness 连接。typing 不持久化、不写库，本 pack 不改变 seed 状态。"
+  },
+  "description": "typing 端点与帧（草案 §4.7 / 03 §7）：start/stop 与 expiresAt=at+5000、帧只发同会话其它 app 连接（不下发 harness）、每设备每会话 ≥2s 限流 429、非成员 404、不 bump rev、不计未读；含 R2 之外无需测试钩子的全部状态断言。",
+  "typingContract": {
+    "endpoint": "POST /conversations/{id}/typing",
+    "stateEnum": ["start", "stop"],
+    "responseFields": ["ok", "expiresAt"],
+    "ttlMs": 5000,
+    "rateLimitMs": 2000,
+    "rateLimitGranularity": "device+conversation",
+    "persisted": false,
+    "deliverTo": "同会话其它 app 连接（含同账号其它设备）",
+    "neverDeliverToHarness": true,
+    "doesNotBumpRev": true,
+    "countsAsUnread": false,
+    "clearOn": ["stop", "ttl_expired", "message_sent", "disconnect"],
+    "clientFallbackMs": 10000
+  },
+  "cases": [
+    {
+      "name": "typing-start-to-other-member",
+      "tags": ["P1", "typing", "sse"],
+      "sseListen": {
+        "token": "${token_acc0000000002}",
+        "openBefore": "typing-start-to-other-member",
+        "timeoutMs": 2000
+      },
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c1/typing",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "state": "start"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "expiresAt": "$now+5000"
+        },
+        "sse": [
+          {
+            "kind": "typing",
+            "conversationId": "c1",
+            "member": {
+              "kind": "account",
+              "id": "acc0000000001"
+            },
+            "state": "start",
+            "expiresAt": "$now+5000"
+          }
+        ]
+      },
+      "asserts": [
+        "json.expiresAt >= $now+4500 && json.expiresAt <= $now+5500",
+        "frames.typing[0].expiresAt == json.expiresAt"
+      ],
+      "notes": "d1 在 c1 发起 start：响应返回 expiresAt（at+5000ms，服务端时钟）；acc0000000002 的 app 连接收到 typing 帧，member 只带 {kind,id}、无正文。typing 不持久化、不写库。"
+    },
+    {
+      "name": "typing-rate-limited-429",
+      "tags": ["P1", "typing", "negative", "rate-limit"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c1/typing",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "state": "start"
+        }
+      },
+      "expect": {
+        "status": 429,
+        "ok": false,
+        "json": {
+          "code": "rate_limited"
+        },
+        "details": {
+          "retryAfterMs": "${anyInt}"
+        },
+        "headers": {
+          "Retry-After": "${anyIntAsString}"
+        },
+        "jsonAbsent": ["retryAfterMs"]
+      },
+      "asserts": [
+        "json.code == \"rate_limited\""
+      ],
+      "notes": "同一设备(d1)同一会话(c1)在 2s 内再次 typing → 429 rate_limited；retryAfterMs 只在 details（同时带 Retry-After 秒头）。测试时钟固定在 $now，故两步必然 <2s。限流按「设备+会话」维度，不影响其它设备/会话。"
+    },
+    {
+      "name": "typing-stop-from-second-device",
+      "tags": ["P1", "typing", "sse"],
+      "sseListen": {
+        "token": "${token_acc0000000002}",
+        "openBefore": "typing-stop-from-second-device",
+        "timeoutMs": 2000
+      },
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c1/typing",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_d2}"
+        },
+        "json": {
+          "state": "stop"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "expiresAt": "$now"
+        },
+        "sse": [
+          {
+            "kind": "typing",
+            "conversationId": "c1",
+            "member": {
+              "kind": "account",
+              "id": "acc0000000001"
+            },
+            "state": "stop",
+            "expiresAt": "$now"
+          }
+        ]
+      },
+      "notes": "同账号另一设备 d2 发 stop 不受 d1 的限流影响（限流维度=设备+会话）；stop 的 expiresAt=at（即熄灭），客户端据此清除输入指示。"
+    },
+    {
+      "name": "typing-start-to-same-account-other-device",
+      "tags": ["P1", "typing", "sse", "multi-device"],
+      "sseListen": {
+        "token": "${token_acc0000000001_d2}",
+        "openBefore": "typing-start-to-same-account-other-device",
+        "timeoutMs": 2000
+      },
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c2/typing",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "state": "start"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "sse": [
+          {
+            "kind": "typing",
+            "conversationId": "c2",
+            "member": {
+              "kind": "account",
+              "id": "acc0000000001"
+            },
+            "state": "start",
+            "expiresAt": "$now+5000"
+          }
+        ]
+      },
+      "notes": "d1 在 c2 的 typing 帧推给同账号另一设备 d2（同会话其它 app 连接）；帧带 conversationId 隔离，不串会话。"
+    },
+    {
+      "name": "typing-other-account-member-to-acc0000000001-device",
+      "tags": ["P1", "typing", "sse"],
+      "sseListen": {
+        "token": "${token_acc0000000001_d2}",
+        "openBefore": "typing-other-account-member-to-acc0000000001-device",
+        "timeoutMs": 2000
+      },
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c1/typing",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        },
+        "json": {
+          "state": "start"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "sse": [
+          {
+            "kind": "typing",
+            "conversationId": "c1",
+            "member": {
+              "kind": "account",
+              "id": "acc0000000002"
+            },
+            "state": "start",
+            "expiresAt": "$now+5000"
+          }
+        ]
+      },
+      "asserts": [
+        "frames.typing[0].member.id == \"acc0000000002\""
+      ],
+      "notes": "c1 的另一成员 acc0000000002 发起 start，acc0000000001 的 d2 连接收到 member.id=acc0000000002 的帧；typing 跨账号只在会话成员间传递。"
+    },
+    {
+      "name": "typing-no-frame-to-harness",
+      "tags": ["P1", "typing", "sse", "harness"],
+      "sseListen": {
+        "token": "${token_acc0000000001_h1}",
+        "openBefore": "typing-no-frame-to-harness",
+        "timeoutMs": 1500
+      },
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c2/typing",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_d2}"
+        },
+        "json": {
+          "state": "start"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "sse": [],
+        "forbiddenKinds": ["typing", "read"]
+      },
+      "notes": "A7/§4.7：typing 不下发 harness 连接（h1 承载 a1，即使 a1 是 c2 成员）；窗口内不得出现 typing/read 帧。"
+    },
+    {
+      "name": "typing-harness-sender-allowed",
+      "tags": ["P1", "typing", "harness"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c2/typing",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_h1}"
+        },
+        "json": {
+          "state": "start"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "expiresAt": "$now+5000"
+        }
+      },
+      "asserts": [
+        "json.expiresAt >= $now+4500 && json.expiresAt <= $now+5500"
+      ],
+      "notes": "03 §7：typing 权限为会话成员，app 与 harness 都可发（harness 处理一轮回复时发 start/stop）。下行帧的 member 身份（agent 还是承载账号设备）草案 §4.7 未定义 → 本 case 只断言发送成功与 TTL，不下发帧断言（见 README §9 待补项）。"
+    },
+    {
+      "name": "typing-harness-nonmember-404",
+      "tags": ["P1", "typing", "harness", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c1/typing",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_h1}"
+        },
+        "json": {
+          "state": "start"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "conversation_not_found"
+        }
+      },
+      "notes": "h1 已 attach 的 a1 只在 c2，c1 不在 harness 可见范围 → 404 conversation_not_found（B13：不可见/非成员统一 404）。"
+    },
+    {
+      "name": "typing-app-nonmember-404",
+      "tags": ["P1", "typing", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c1/typing",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000003}"
+        },
+        "json": {
+          "state": "start"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "conversation_not_found"
+        }
+      },
+      "notes": "acc0000000003 不是 c1 成员：app token 非成员一律 404 conversation_not_found（不得 403 not_member，B13）。"
+    },
+    {
+      "name": "typing-nonexistent-conversation-404",
+      "tags": ["P1", "typing", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c99/typing",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "state": "start"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "conversation_not_found"
+        }
+      },
+      "notes": "不存在与会话不可见同码同状态，不泄漏会话存在性。"
+    },
+    {
+      "name": "typing-stop-without-active-start",
+      "tags": ["P1", "typing", "requiresTestHook"],
+      "mocks": {
+        "clockMs": "$now+6000"
+      },
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c2/typing",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "state": "stop"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "expiresAt": "$now+6000"
+        }
+      },
+      "notes": "无活跃输入的 stop 幂等成功（服务端不持久化，无需状态机报错）。需要测试钩子把服务端时钟推进 6s：① 绕过 d1+c2 的 2s 限流；② 同时验证前面 start 的 5s TTL 已过期、服务端不为过期推 stop 帧（到期由客户端按 expiresAt 熄灭）。"
+    },
+    {
+      "name": "typing-state-enumeration",
+      "tags": ["P1", "typing", "contract"],
+      "expect": {
+        "enum": {
+          "field": "typing.state",
+          "values": ["start", "stop"],
+          "exact": true
+        }
+      },
+      "notes": "typing.state 全量枚举（草案 §4.7）；不得出现 stopating/pause 等取值。非法 state 的专用错误码草案 §1.5 未列 → fixtures 暂不断言（见 README §9 待补项）。"
+    },
+    {
+      "name": "typing-does-not-bump-rev",
+      "tags": ["P1", "typing", "sync"],
+      "request": {
+        "method": "GET",
+        "path": "/sync?sinceRev=100",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "rev": 100,
+          "unchanged": true
+        },
+        "jsonAbsent": ["doc"]
+      },
+      "asserts": [
+        "json.rev == 100"
+      ],
+      "notes": "前面若干 typing 之后 rev 仍为 seed 的 100 且 unchanged:true → typing 不 bump rev（草案 §6）；unchanged 时不带 doc。"
+    },
+    {
+      "name": "typing-does-not-count-unread",
+      "tags": ["P1", "typing", "unread"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations/c1",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "conversation": {
+            "conversationId": "c1",
+            "lastSeq": 3,
+            "readSeq": 1,
+            "unread": 1
+          }
+        }
+      },
+      "notes": "typing 不产生消息、不计未读：c1 对 acc0000000001/d1 仍是 lastSeq=3、readSeq=1、unread=1（seed 值）。"
+    }
+  ]
+}

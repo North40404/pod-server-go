@@ -1,0 +1,1480 @@
+{
+  "kind": "pack",
+  "pack": "groups/01-create-invite",
+  "fixturesVersion": "4.4.1",
+  "protocol": 4,
+  "phase": "R2",
+  "given": ["seed/base"],
+  "precondition": {
+    "load": "seed/base.json",
+    "note": "R2 预留 pack：P1 阶段可整体跳过，不阻塞 P1 退出。seed 无群；acc0000000001 名下 agent a1/a2；acc0000000002 与 acc0000000001 是好友、acc0000000003 是陌生人。群号按草案 §1.1 的 g{n} 取首个群（与 errors/01 的 createGroup 约定一致）；具体起值（04 §15 写 g20000001 起）未在草案冻结，故断言只校验 /^g[0-9]+$/ 并用 capture 串联，不写死数字。"
+  },
+  "description": "群（草案 §7 / 04）：建群（默认设置/owner 成员/同 owner agent、跨 owner 400、群名与上限 400）、成员直加与上限（maxMembers/maxAgents/limit_below_current）、邀请-接受状态机（pending/accepted/已决定 409/上限失败/memberInvite 开关）、joinPolicy=request 申请入群、规则（默认值/更新/旧字段 400/非法枚举/harness 代改）、mention 静默过滤与 400 边界、grants 默认与 scope、群主退群 409、解散后 404。全部为 R2 契约断言（P1 可跳过执行）。",
+  "groupsContract": {
+    "groupIdField": "conversationId（A8：不再输出 groupId；路径 {gid}=conversationId）",
+    "groupIdPattern": "^g[0-9]+$（起值未冻结，见 README §9 待补项）",
+    "roles": ["owner", "admin", "member"],
+    "agentRole": "agent 只能是 member",
+    "settingsDefaults": {
+      "maxMembers": 50,
+      "maxAgents": 10,
+      "memberInvite": false,
+      "joinPolicy": "invite_only",
+      "visibility": "private"
+    },
+    "rulesDefaults": {
+      "trigger": "mention-only",
+      "agentWakeMode": "off",
+      "exceptionsMode": "all"
+    },
+    "hardLimits": { "maxMembers": 500, "maxAgents": 50 },
+    "inviteTtlMs": 604800000,
+    "maxMentions": 32,
+    "nonmemberCode": "group_not_found",
+    "directAddCrossOwnerCode": "invalid_member",
+    "inviteSameOwnerCode": "invalid_invitee",
+    "memberLimitCode": "member_limit_exceeded",
+    "ownerLeaveCode": "owner_cannot_leave",
+    "dissolveVisibility": "解散后对外恒 404 group_not_found"
+  },
+  "cases": [
+    {
+      "name": "group-create-basic",
+      "tags": ["R2", "groups"],
+      "request": {
+        "method": "POST",
+        "path": "/groups",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "name": "三个臭皮匠"
+        }
+      },
+      "capture": {
+        "groupId": "json.group.conversationId"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "group": {
+            "name": "三个臭皮匠",
+            "ownerAccountId": "acc0000000001",
+            "settings": {
+              "maxMembers": 50,
+              "maxAgents": 10,
+              "memberInvite": false,
+              "joinPolicy": "invite_only",
+              "visibility": "private"
+            },
+            "members": [
+              {
+                "kind": "account",
+                "id": "acc0000000001",
+                "role": "owner",
+                "displayName": "阿岚"
+              }
+            ]
+          }
+        },
+        "jsonAbsent": ["group.groupId"]
+      },
+      "asserts": [
+        "json.group.conversationId =~ /^g[0-9]+$/",
+        "json.group.members.length == 1",
+        "json.group.members[0].role == \"owner\""
+      ],
+      "notes": "建群最小体：携带者即 owner、默认设置/规则、只写入 owner 成员；DTO 主键统一 conversationId，04 的 groupId 字段不再输出（A8）。群号段起值未在草案冻结 → 只断言 g{n} 形态（README §9 待补项）。"
+    },
+    {
+      "name": "group-list-acc0000000001",
+      "tags": ["R2", "groups"],
+      "request": {
+        "method": "GET",
+        "path": "/groups",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "groups": [
+            {
+              "conversationId": "${groupId}",
+              "name": "三个臭皮匠",
+              "ownerAccountId": "acc0000000001",
+              "role": "owner",
+              "memberCount": 1,
+              "agentCount": 0
+            }
+          ]
+        }
+      },
+      "asserts": [
+        "json.groups.length == 1"
+      ],
+      "notes": "GET /groups 返回精简 GroupSummary（conversationId/name/avatar/ownerAccountId/role/memberCount/agentCount/lastSeq/unread）；memberCount 账号成员含 owner、不含 agent。"
+    },
+    {
+      "name": "group-get-detail",
+      "tags": ["R2", "groups"],
+      "request": {
+        "method": "GET",
+        "path": "/groups/${groupId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "group": {
+            "conversationId": "${groupId}",
+            "name": "三个臭皮匠",
+            "ownerAccountId": "acc0000000001",
+            "settings": {
+              "joinPolicy": "invite_only",
+              "visibility": "private"
+            }
+          }
+        },
+        "jsonAbsent": ["group.groupId"]
+      },
+      "asserts": [
+        "json.group.members.length == 1",
+        "absent(json.group.rules)"
+      ],
+      "notes": "群详情含 members/settings；规则走单独端点（GET /groups/{gid}/rules），详情不冗余返回 rules。"
+    },
+    {
+      "name": "group-create-with-own-agent",
+      "tags": ["R2", "groups"],
+      "request": {
+        "method": "POST",
+        "path": "/groups",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "name": "多助手群",
+          "members": [
+            {
+              "kind": "agent",
+              "id": "a1"
+            }
+          ]
+        }
+      },
+      "capture": {
+        "groupId2": "json.group.conversationId"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "group": {
+            "name": "多助手群",
+            "ownerAccountId": "acc0000000001"
+          }
+        }
+      },
+      "asserts": [
+        "json.group.members.length == 2"
+      ],
+      "notes": "R1 主路径：建群时 members[] 只能含请求者本人与其名下 agent（同 owner）；agent 角色恒 member。成员数组顺序草案未冻结，只断言集合大小与 owner 存在，不逐元素断言顺序。"
+    },
+    {
+      "name": "group-create-cross-owner-member-400",
+      "tags": ["R2", "groups", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/groups",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "name": "跨账号群",
+          "members": [
+            {
+              "kind": "account",
+              "id": "acc0000000002"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_member"
+        }
+      },
+      "notes": "直接添加（建群/加成员）的目标必须与请求者同 owner；跨 owner 直加 → 400 invalid_member（提示改邀请）。"
+    },
+    {
+      "name": "group-create-invalid-name-400",
+      "tags": ["R2", "groups", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/groups",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "name": ""
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_group_name"
+        }
+      },
+      "notes": "群名 trim 后长度 1–40（建群与改资料统一）→ 空名 400 invalid_group_name。"
+    },
+    {
+      "name": "group-create-invalid-limit-400",
+      "tags": ["R2", "groups", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/groups",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "name": "上限非法群",
+          "settings": {
+            "maxMembers": 501
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_limit"
+        }
+      },
+      "notes": "上限硬上限：maxMembers 1–500、maxAgents 0–50；越界/负数 → 400 invalid_limit。"
+    },
+    {
+      "name": "group-add-own-agent",
+      "tags": ["R2", "groups", "members"],
+      "request": {
+        "method": "POST",
+        "path": "/groups/${groupId}/members",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "members": [
+            {
+              "kind": "agent",
+              "id": "a2"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "added": [
+            {
+              "kind": "agent",
+              "id": "a2",
+              "role": "member"
+            }
+          ]
+        }
+      },
+      "asserts": [
+        "json.added.length == 1"
+      ],
+      "notes": "owner 直接加自己名下 agent（同 owner）成功；不产生邀请记录；默认角色 member。"
+    },
+    {
+      "name": "group-add-member-again-409",
+      "tags": ["R2", "groups", "members", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/groups/${groupId}/members",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "members": [
+            {
+              "kind": "agent",
+              "id": "a2"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "already_member"
+        }
+      },
+      "notes": "目标已在群内 → 409 already_member（直接添加/邀请共用该码）。"
+    },
+    {
+      "name": "group-add-cross-owner-400",
+      "tags": ["R2", "groups", "members", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/groups/${groupId}/members",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "members": [
+            {
+              "kind": "account",
+              "id": "acc0000000003"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_member"
+        }
+      },
+      "notes": "跨 owner 直加 → 400 invalid_member（必须走邀请；同 owner 目标走邀请则是 400 invalid_invitee）。"
+    },
+    {
+      "name": "group-nonmember-get-404",
+      "tags": ["R2", "groups", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/groups/${groupId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000003}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "group_not_found"
+        }
+      },
+      "notes": "反枚举：不存在、已解散、请求者非成员 → 一律 404 group_not_found（唯一例外是 joinPolicy=request 的申请端点）。"
+    },
+    {
+      "name": "group-invite-create-acc0000000002",
+      "tags": ["R2", "groups", "invite"],
+      "request": {
+        "method": "POST",
+        "path": "/groups/${groupId}/invites",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "invitee": {
+            "kind": "account",
+            "id": "acc0000000002"
+          },
+          "role": "member"
+        }
+      },
+      "capture": {
+        "inviteId": "json.invite.inviteId"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "invite": {
+            "inviteId": "i1",
+            "conversationId": "${groupId}",
+            "direction": "invite",
+            "invitee": {
+              "kind": "account",
+              "id": "acc0000000002"
+            },
+            "inviter": {
+              "kind": "account",
+              "id": "acc0000000001"
+            },
+            "role": "member",
+            "status": "pending"
+          }
+        }
+      },
+      "asserts": [
+        "has(json.invite.expiresAt)"
+      ],
+      "notes": "跨 owner 邀请：owner 恒可发起；invite.status=pending、TTL 7 天、inviter 恒为账号；邀请不泄露群内成员明细。"
+    },
+    {
+      "name": "group-invite-same-owner-400",
+      "tags": ["R2", "groups", "invite", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/groups/${groupId}/invites",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "invitee": {
+            "kind": "agent",
+            "id": "a1"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_invitee"
+        }
+      },
+      "notes": "a1 与请求者同 owner 且未在群内：同 owner 目标应走直接添加 → 邀请返回 400 invalid_invitee。"
+    },
+    {
+      "name": "group-invites-list-acc0000000002",
+      "tags": ["R2", "groups", "invite"],
+      "request": {
+        "method": "GET",
+        "path": "/group-invites",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "invites": [
+            {
+              "inviteId": "${inviteId}",
+              "direction": "invite",
+              "status": "pending",
+              "invitee": {
+                "kind": "account",
+                "id": "acc0000000002"
+              },
+              "inviter": {
+                "kind": "account",
+                "id": "acc0000000001"
+              }
+            }
+          ]
+        }
+      },
+      "asserts": [
+        "json.invites.length == 1"
+      ],
+      "notes": "受邀方 GET /group-invites 只看自己的 pending 邀请；pending 阶段只暴露群名/头像/成员数/邀请人昵称，不含群内其它成员。"
+    },
+    {
+      "name": "group-invite-accept-acc0000000002",
+      "tags": ["R2", "groups", "invite"],
+      "request": {
+        "method": "POST",
+        "path": "/group-invites/${inviteId}/decide",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        },
+        "json": {
+          "decision": "accept"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "invite": {
+            "inviteId": "${inviteId}",
+            "status": "accepted"
+          }
+        }
+      },
+      "asserts": [
+        "has(json.invite.decidedAt)"
+      ],
+      "notes": "受邀方决定权归本人：accept → 写 conversation_members（角色 member）并广播 state；接受时二次复核上限/群状态/可见性。"
+    },
+    {
+      "name": "group-invite-decide-again-409",
+      "tags": ["R2", "groups", "invite", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/group-invites/${inviteId}/decide",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        },
+        "json": {
+          "decision": "decline"
+        }
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "invite_already_decided"
+        }
+      },
+      "notes": "终态（accepted/declined/revoked/expired）不可逆：再次 decide → 409 invite_already_decided，并返回当前状态（不重复写成员）。"
+    },
+    {
+      "name": "group-member-get-after-join",
+      "tags": ["R2", "groups", "members"],
+      "request": {
+        "method": "GET",
+        "path": "/groups/${groupId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "group": {
+            "conversationId": "${groupId}"
+          }
+        }
+      },
+      "asserts": [
+        "json.group.members.length == 3"
+      ],
+      "notes": "接受邀请后 acc0000000002 成为 member；成员列表顺序草案未冻结（owner 恒在首位是常见实现但不作断言），只断言集合大小：acc0000000001/acc0000000002/a2 共 3 个成员、账号 memberCount=2、agentCount=1。"
+    },
+    {
+      "name": "group-invite-by-member-disabled-403",
+      "tags": ["R2", "groups", "invite", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/groups/${groupId}/invites",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        },
+        "json": {
+          "invitee": {
+            "kind": "account",
+            "id": "acc0000000003"
+          }
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "invite_not_allowed"
+        }
+      },
+      "notes": "memberInvite=false（默认）时普通 member 不能邀请 → 403 invite_not_allowed；owner/admin 恒可邀请（与 joinPolicy 正交）。"
+    },
+    {
+      "name": "group-settings-update",
+      "tags": ["R2", "groups", "settings"],
+      "request": {
+        "method": "PATCH",
+        "path": "/groups/${groupId}/settings",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "memberInvite": true,
+          "maxMembers": 5
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "settings": {
+            "maxMembers": 5,
+            "maxAgents": 10,
+            "memberInvite": true,
+            "joinPolicy": "invite_only",
+            "visibility": "private"
+          }
+        }
+      },
+      "notes": "仅 owner 可改群设置；设置只影响未来操作、不追溯移除存量成员；成功广播一次 state（rulesVersion 不变）。"
+    },
+    {
+      "name": "group-invite-by-member-allowed",
+      "tags": ["R2", "groups", "invite"],
+      "request": {
+        "method": "POST",
+        "path": "/groups/${groupId}/invites",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        },
+        "json": {
+          "invitee": {
+            "kind": "account",
+            "id": "acc0000000003"
+          }
+        }
+      },
+      "capture": {
+        "inviteId2": "json.invite.inviteId"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "invite": {
+            "direction": "invite",
+            "status": "pending",
+            "invitee": {
+              "kind": "account",
+              "id": "acc0000000003"
+            },
+            "inviter": {
+              "kind": "account",
+              "id": "acc0000000002"
+            }
+          }
+        }
+      },
+      "notes": "memberInvite=true 后普通 member 可发起邀请；inviter 记录实际邀请人 acc0000000002（账号）。"
+    },
+    {
+      "name": "group-settings-maxmembers-lower-allowed",
+      "tags": ["R2", "groups", "settings"],
+      "request": {
+        "method": "PATCH",
+        "path": "/groups/${groupId}/settings",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "maxMembers": 2
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "settings": {
+            "maxMembers": 2
+          }
+        }
+      },
+      "notes": "下调到等于当前账号成员数（acc0000000001/acc0000000002=2）允许；只为下一 case 制造满员（接受时复核上限）。"
+    },
+    {
+      "name": "group-invite-accept-over-limit-409",
+      "tags": ["R2", "groups", "invite", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/group-invites/${inviteId2}/decide",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000003}"
+        },
+        "json": {
+          "decision": "accept"
+        }
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "member_limit_exceeded"
+        }
+      },
+      "notes": "接受时复核上限：maxMembers=2 已满 → 409 member_limit_exceeded，邀请置 expired、不自动排队（不写成员）。"
+    },
+    {
+      "name": "group-nonmember-after-limit-404",
+      "tags": ["R2", "groups", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/groups/${groupId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000003}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "group_not_found"
+        }
+      },
+      "notes": "上限失败后 acc0000000003 仍非成员 → 404 group_not_found；邀请已 expired 不可复用。"
+    },
+    {
+      "name": "group-settings-limit-below-current-409",
+      "tags": ["R2", "groups", "settings", "negative"],
+      "request": {
+        "method": "PATCH",
+        "path": "/groups/${groupId}/settings",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "maxMembers": 1
+        }
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "limit_below_current"
+        }
+      },
+      "notes": "下调上限低于现有成员数（当前 2 账号成员）→ 409 limit_below_current（要求先移除成员）。"
+    },
+    {
+      "name": "group-settings-restore-and-join-policy",
+      "tags": ["R2", "groups", "settings"],
+      "request": {
+        "method": "PATCH",
+        "path": "/groups/${groupId}/settings",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "maxMembers": 5,
+          "joinPolicy": "request"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "settings": {
+            "maxMembers": 5,
+            "joinPolicy": "request"
+          }
+        }
+      },
+      "notes": "恢复上限并把 joinPolicy 设为 request（唯一允许非成员得知群存在的入口仅在该策略下受理申请）。"
+    },
+    {
+      "name": "group-join-request-acc0000000003",
+      "tags": ["R2", "groups", "join"],
+      "request": {
+        "method": "POST",
+        "path": "/groups/${groupId}/join-requests",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000003}"
+        },
+        "json": {
+          "message": "加我一个"
+        }
+      },
+      "capture": {
+        "joinInviteId": "json.invite.inviteId"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "invite": {
+            "direction": "join",
+            "status": "pending",
+            "invitee": {
+              "kind": "account",
+              "id": "acc0000000003"
+            }
+          }
+        }
+      },
+      "notes": "joinPolicy=request：非成员提交申请，落 GroupInvite(direction=join) 共用状态机；申请报文只含 message（≤200 字）、不携带角色。"
+    },
+    {
+      "name": "group-join-request-accept-by-owner",
+      "tags": ["R2", "groups", "join"],
+      "request": {
+        "method": "POST",
+        "path": "/group-invites/${joinInviteId}/decide",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "decision": "accept"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "invite": {
+            "inviteId": "${joinInviteId}",
+            "status": "accepted"
+          }
+        }
+      },
+      "notes": "join 方向决定权归群 owner/admin：接受后 acc0000000003 入群（账号成员数 3）。"
+    },
+    {
+      "name": "group-owner-leave-409",
+      "tags": ["R2", "groups", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/groups/${groupId}/leave",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "owner_cannot_leave"
+        }
+      },
+      "notes": "群主不能退群（须解散或转让；转让 R2 可裁剪）→ 409 owner_cannot_leave。"
+    },
+    {
+      "name": "group-rules-defaults",
+      "tags": ["R2", "groups", "rules"],
+      "request": {
+        "method": "GET",
+        "path": "/groups/${groupId}/rules",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "capture": {
+        "rulesVersion0": "json.rulesVersion"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "rules": {
+            "trigger": "mention-only",
+            "agentWakeMode": "off",
+            "exceptions": {
+              "mode": "all",
+              "members": []
+            }
+          }
+        }
+      },
+      "asserts": [
+        "has(json.rulesVersion)",
+        "has(json.rules.limits)"
+      ],
+      "notes": "建群默认规则（草案 §7.1 冻结 trigger=mention-only、agentWakeMode=off；exceptions.mode 默认 all）；limits 默认值见 04 §2.3（roundBudget/ratePerMinute/packLimit/messageMaxChars/packMaxChars/quietHours），草案未复述 → fixtures 只断言 draft 已确认项与 limits 存在性。服务端只做形状校验与存储、不解释语义；rulesVersion 为群内单调递增计数。"
+    },
+    {
+      "name": "group-rules-update",
+      "tags": ["R2", "groups", "rules"],
+      "request": {
+        "method": "PUT",
+        "path": "/groups/${groupId}/rules",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "rules": {
+            "trigger": "all",
+            "agentWakeMode": "mention",
+            "exceptions": {
+              "mode": "all",
+              "members": []
+            },
+            "limits": {
+              "roundBudget": 5,
+              "ratePerMinute": 6,
+              "packLimit": 10,
+              "messageMaxChars": 200,
+              "packMaxChars": 500,
+              "quietHours": null
+            }
+          }
+        }
+      },
+      "capture": {
+        "rulesVersion1": "json.rulesVersion"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "rules": {
+            "trigger": "all",
+            "agentWakeMode": "mention"
+          }
+        }
+      },
+      "asserts": [
+        "json.rulesVersion > ${rulesVersion0}"
+      ],
+      "notes": "owner 可改规则（harness token 代改见后 case）；每次规则变更 rulesVersion+1（供 harness 缓存失效）；规则不拦消息。"
+    },
+    {
+      "name": "group-rules-legacy-field-400",
+      "tags": ["R2", "groups", "rules", "negative"],
+      "request": {
+        "method": "PUT",
+        "path": "/groups/${groupId}/rules",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "rules": {
+            "allowAgentTrigger": true
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_rules"
+        }
+      },
+      "notes": "旧字段 allowAgentTrigger 兼容读为 agentWakeMode:\"any\"，但写接口不再接受 → 400 invalid_rules。"
+    },
+    {
+      "name": "group-rules-invalid-enum-400",
+      "tags": ["R2", "groups", "rules", "negative"],
+      "request": {
+        "method": "PUT",
+        "path": "/groups/${groupId}/rules",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "rules": {
+            "trigger": "agents-only"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_rules"
+        }
+      },
+      "notes": "trigger 枚举 human-only|mention-only|all；agentWakeMode off|mention|any；非法枚举/类型 → 400 invalid_rules。"
+    },
+    {
+      "name": "group-rules-by-harness-token",
+      "tags": ["R2", "groups", "rules", "harness"],
+      "request": {
+        "method": "PUT",
+        "path": "/groups/${groupId}/rules",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_h1}"
+        },
+        "json": {
+          "rules": {
+            "trigger": "all",
+            "agentWakeMode": "mention",
+            "exceptions": {
+              "mode": "all",
+              "members": []
+            },
+            "limits": {
+              "roundBudget": 5,
+              "ratePerMinute": 6,
+              "packLimit": 10,
+              "messageMaxChars": 200,
+              "packMaxChars": 500,
+              "quietHours": null
+            }
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "rules": {
+            "trigger": "all"
+          }
+        }
+      },
+      "notes": "声明类操作（规则/设置/资料）账号匹配即可、token 角色不限：owner 名下 harness token 可代改规则（保留桥接面板）；成员与解散属账号级动作必须 app token。"
+    },
+    {
+      "name": "group-mention-filter",
+      "tags": ["R2", "groups", "messages", "mentions"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/${groupId}/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-g-0001",
+          "text": "大家看下 @acc0000000003",
+          "mentions": [
+            {
+              "kind": "account",
+              "id": "acc0000000003"
+            },
+            {
+              "kind": "agent",
+              "id": "a1"
+            },
+            {
+              "kind": "account",
+              "id": "acc0000000003"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "message": {
+            "messageId": "m8",
+            "conversationId": "${groupId}",
+            "seq": 1,
+            "sender": {
+              "kind": "account",
+              "id": "acc0000000001"
+            },
+            "mentions": [
+              {
+                "kind": "account",
+                "id": "acc0000000003"
+              }
+            ]
+          }
+        }
+      },
+      "asserts": [
+        "json.message.mentions.length == 1"
+      ],
+      "notes": "群消息 mention 校验：① 先去重（保留首次顺序）② 剔除非当前会话成员（a1 不是本群成员 → 静默剔除）③ 落库/推送只用过滤后集合。原数组 [acc0000000003,a1,acc0000000003] → [acc0000000003]。"
+    },
+    {
+      "name": "group-mention-invalid-element-400",
+      "tags": ["R2", "groups", "messages", "mentions", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/${groupId}/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-g-0002",
+          "text": "非法 mention 元素",
+          "mentions": ["acc0000000003"]
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_mentions"
+        }
+      },
+      "notes": "mentions 元素必须是 {kind,id} MemberRef；字符串元素 → 400 invalid_mentions（草案 §1.5/A3）。"
+    },
+    {
+      "name": "group-mention-too-many-400",
+      "tags": ["R2", "groups", "messages", "mentions", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/${groupId}/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-g-0003",
+          "text": "超量 mention",
+          "mentions": "${tooManyMentions33}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "too_many_mentions"
+        }
+      },
+      "notes": "mentions 上限 32（A3）：33 个 MemberRef → 400 too_many_mentions（数量校验在去重之后，去重不会把 33 降到 32 以下）。"
+    },
+    {
+      "name": "group-create-agent-limit-group",
+      "tags": ["R2", "groups", "settings"],
+      "request": {
+        "method": "POST",
+        "path": "/groups",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "name": "单助手群",
+          "settings": {
+            "maxAgents": 1
+          }
+        }
+      },
+      "capture": {
+        "groupId3": "json.group.conversationId"
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "group": {
+            "settings": {
+              "maxAgents": 1
+            }
+          }
+        }
+      },
+      "notes": "建群可带 settings（04 §11 请求字段）；maxAgents 0–50（硬上限），本群设 1 用于下一 case 的 agent 上限断言。"
+    },
+    {
+      "name": "group-add-agent-within-limit",
+      "tags": ["R2", "groups", "members"],
+      "request": {
+        "method": "POST",
+        "path": "/groups/${groupId3}/members",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "members": [
+            {
+              "kind": "agent",
+              "id": "a1"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "added": [
+            {
+              "kind": "agent",
+              "id": "a1"
+            }
+          ]
+        }
+      },
+      "notes": "maxAgents=1 时加入第 1 个 agent 成功（agent 不计入 maxMembers）。"
+    },
+    {
+      "name": "group-add-agent-over-limit-409",
+      "tags": ["R2", "groups", "members", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/groups/${groupId3}/members",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "members": [
+            {
+              "kind": "agent",
+              "id": "a2"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "agent_limit_exceeded"
+        }
+      },
+      "notes": "agent 成员数超 maxAgents → 409 agent_limit_exceeded（账号成员超限对应 member_limit_exceeded）；上限在两个时点校验：加入与接受邀请。"
+    },
+    {
+      "name": "group-agent-create-acc0000000002-a3",
+      "tags": ["R2", "groups", "agent"],
+      "request": {
+        "method": "POST",
+        "path": "/agents",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        },
+        "json": {
+          "name": "小满助手",
+          "visibility": "private"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "agent": {
+            "agentId": "a3",
+            "ownerAccountId": "acc0000000002",
+            "visibility": "private"
+          }
+        }
+      },
+      "notes": "为可见性双向校验准备：acc0000000002 的 private agent a3。"
+    },
+    {
+      "name": "group-invite-private-agent-403",
+      "tags": ["R2", "groups", "invite", "visibility", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/groups/${groupId}/invites",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "invitee": {
+            "kind": "agent",
+            "id": "a3"
+          }
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "forbidden_visibility"
+        }
+      },
+      "notes": "visibility=private 的 agent 不得进入含非 owner 账号成员的群（本群有 acc0000000002/acc0000000003）→ 403 forbidden_visibility；反向（邀请账号进已有他人 private agent 的群）同码。"
+    },
+    {
+      "name": "group-grants-list-default",
+      "tags": ["R2", "groups", "grants"],
+      "request": {
+        "method": "GET",
+        "path": "/agents/a1/grants",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "grants": []
+        }
+      },
+      "asserts": [
+        "json.grants.length == 0"
+      ],
+      "notes": "无行 = 默认 allowMention=true、allowDm=false（隐私默认最严）；grants 端点只允许 agent owner。"
+    },
+    {
+      "name": "group-grants-put-conversation",
+      "tags": ["R2", "groups", "grants"],
+      "request": {
+        "method": "PUT",
+        "path": "/agents/a1/grants",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "scope": "conversation",
+          "conversationId": "${groupId2}",
+          "allowMention": false,
+          "allowDm": true
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "grant": {
+            "agentId": "a1",
+            "scope": "conversation",
+            "conversationId": "${groupId2}",
+            "allowMention": false,
+            "allowDm": true
+          }
+        }
+      },
+      "asserts": [
+        "has(json.grant.updatedAt)"
+      ],
+      "notes": "scope=conversation 必须绑定该 agent 当前所在的 group 会话（a1 在 g2）→ 写 grant；allowMention=false 时群内 mention 会被静默剔除，allowDm=true 允许该群成员建 dm_agent。"
+    },
+    {
+      "name": "group-grants-list-after-put",
+      "tags": ["R2", "groups", "grants"],
+      "request": {
+        "method": "GET",
+        "path": "/agents/a1/grants",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "grants": [
+            {
+              "agentId": "a1",
+              "scope": "conversation",
+              "conversationId": "${groupId2}",
+              "allowMention": false,
+              "allowDm": true
+            }
+          ]
+        }
+      },
+      "asserts": [
+        "json.grants.length == 1"
+      ],
+      "notes": "grants 行粒度 (agentId,scope,conversationId)；GET 回读与 PUT 一致（非缓存快照）。"
+    },
+    {
+      "name": "group-grants-delete",
+      "tags": ["R2", "groups", "grants"],
+      "request": {
+        "method": "DELETE",
+        "path": "/agents/a1/grants",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "scope": "conversation",
+          "conversationId": "${groupId2}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "deleted": true
+        }
+      },
+      "notes": "删除 grant 后回到默认值（allowMention=true, allowDm=false）；grants 随 conversation_members 同生共死（退群/解散级联删除）。"
+    },
+    {
+      "name": "group-member-leave",
+      "tags": ["R2", "groups", "members"],
+      "request": {
+        "method": "POST",
+        "path": "/groups/${groupId}/leave",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "conversationId": "${groupId}",
+          "left": true
+        }
+      },
+      "notes": "普通 member 可退群；退群后不再收到该群任何帧，其本地缓存由客户端清理。"
+    },
+    {
+      "name": "group-member-after-leave-404",
+      "tags": ["R2", "groups", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/groups/${groupId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "group_not_found"
+        }
+      },
+      "notes": "退群后对群资源一律 404 group_not_found（不泄露存在性）。"
+    },
+    {
+      "name": "group-dissolve-not-owner-403",
+      "tags": ["R2", "groups", "negative"],
+      "request": {
+        "method": "DELETE",
+        "path": "/groups/${groupId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000003}"
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "not_group_owner"
+        }
+      },
+      "notes": "解散仅 owner：acc0000000003 是成员但非 owner → 403 not_group_owner（与「非成员 404」区分：成员关系已知但权限不足用 403）。"
+    },
+    {
+      "name": "group-dissolve",
+      "tags": ["R2", "groups", "dissolve"],
+      "request": {
+        "method": "DELETE",
+        "path": "/groups/${groupId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "conversationId": "${groupId}",
+          "dissolved": true
+        }
+      },
+      "asserts": [
+        "has(json.dissolvedAt)"
+      ],
+      "notes": "owner 解散群：deletedAt 置位、成员关系立即失效、pending 邀请全部 revoked、agent_grants 级联删除、广播 state；对外恒 404 group_not_found。"
+    },
+    {
+      "name": "group-get-after-dissolve-404",
+      "tags": ["R2", "groups", "dissolve"],
+      "request": {
+        "method": "GET",
+        "path": "/groups/${groupId}",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "group_not_found"
+        }
+      },
+      "notes": "解散后即使原 owner 也 404；群号不回收（不可再次创建同号群）。"
+    },
+    {
+      "name": "group-invites-after-dissolve-empty",
+      "tags": ["R2", "groups", "dissolve"],
+      "request": {
+        "method": "GET",
+        "path": "/group-invites",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000003}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "invites": []
+        }
+      },
+      "asserts": [
+        "json.invites.length == 0"
+      ],
+      "notes": "解散使该群 pending 邀请全部 revoked：受邀方列表不再有 pending 邀请（历史记录不影响终端用户视图）。"
+    }
+  ]
+}

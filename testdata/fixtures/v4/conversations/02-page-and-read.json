@@ -1,0 +1,714 @@
+{
+  "kind": "pack",
+  "pack": "conversations/02-page-and-read",
+  "fixturesVersion": "4.4.1",
+  "protocol": 4,
+  "phase": "P1",
+  "given": ["seed/base"],
+  "precondition": {
+    "load": "seed/base.json",
+    "cursors": "seed 已含 c1/c2 的每设备 readSeq，本 pack 不创建新会话、不新发消息，只读/回执"
+  },
+  "description": "历史分页（beforeSeq/afterSeq/空页/非法参数/非成员 404）、每设备已读回执（单调、夹取、不回退、仅 app）、未读精确计数（排除本人、排除 system、自己 agent 计入）、read 帧只推同账号其它 app 连接且不下发 harness。",
+  "cases": [
+    {
+      "name": "page-latest-c1",
+      "tags": ["P1", "messages", "pagination"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations/c1/messages?limit=2",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "conversationId": "c1",
+          "messages": [
+            {
+              "messageId": "m2",
+              "seq": 2,
+              "conversationId": "c1"
+            },
+            {
+              "messageId": "m3",
+              "seq": 3,
+              "conversationId": "c1"
+            }
+          ],
+          "hasMore": true,
+          "headSeq": 2,
+          "tailSeq": 3,
+          "lastSeq": 3
+        }
+      },
+      "asserts": [
+        "json.messages.length == 2",
+        "json.messages[0].seq < json.messages[1].seq"
+      ],
+      "notes": "无锚 = 最新一页（向旧方向取 limit 条），返回始终按 seq 升序；hasMore 表示更旧方向还有。"
+    },
+    {
+      "name": "page-before-seq",
+      "tags": ["P1", "messages", "pagination"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations/c1/messages?limit=2&beforeSeq=3",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "messages": [
+            {
+              "messageId": "m1",
+              "seq": 1
+            },
+            {
+              "messageId": "m2",
+              "seq": 2
+            }
+          ],
+          "hasMore": false,
+          "headSeq": 1,
+          "tailSeq": 2,
+          "lastSeq": 3
+        }
+      },
+      "notes": "beforeSeq 排他边界：seq < 3 的最近 2 条。"
+    },
+    {
+      "name": "page-after-seq",
+      "tags": ["P1", "messages", "pagination"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations/c1/messages?limit=2&afterSeq=1",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "messages": [
+            {
+              "messageId": "m2",
+              "seq": 2
+            },
+            {
+              "messageId": "m3",
+              "seq": 3
+            }
+          ],
+          "hasMore": false,
+          "headSeq": 2,
+          "tailSeq": 3,
+          "lastSeq": 3
+        }
+      },
+      "notes": "afterSeq 排他边界：seq > 1 的最早 2 条；hasMore=false 表示本方向（更新方向）已无更多（草案 §4.5，N2 #4）。"
+    },
+    {
+      "name": "page-after-seq-has-more",
+      "tags": ["P1", "messages", "pagination"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations/c1/messages?limit=1&afterSeq=0",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "messages": [
+            {
+              "messageId": "m1",
+              "seq": 1
+            }
+          ],
+          "hasMore": true,
+          "headSeq": 1,
+          "tailSeq": 1,
+          "lastSeq": 3
+        }
+      }
+    },
+    {
+      "name": "page-empty-after-tail",
+      "tags": ["P1", "messages", "pagination"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations/c1/messages?afterSeq=3",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "messages": [],
+          "hasMore": false,
+          "headSeq": null,
+          "tailSeq": null,
+          "lastSeq": 3
+        }
+      },
+      "notes": "空页 headSeq/tailSeq 为 null，lastSeq 仍为会话当前最大 seq。"
+    },
+    {
+      "name": "page-empty-before-head",
+      "tags": ["P1", "messages", "pagination"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations/c1/messages?beforeSeq=1",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "messages": [],
+          "hasMore": false,
+          "headSeq": null,
+          "tailSeq": null,
+          "lastSeq": 3
+        }
+      }
+    },
+    {
+      "name": "page-invalid-before-seq-negative",
+      "tags": ["P1", "messages", "pagination", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations/c1/messages?beforeSeq=-1",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_seq"
+        }
+      }
+    },
+    {
+      "name": "page-invalid-before-seq-text",
+      "tags": ["P1", "messages", "pagination", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations/c1/messages?beforeSeq=abc",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_seq"
+        }
+      }
+    },
+    {
+      "name": "page-invalid-limit-zero",
+      "tags": ["P1", "messages", "pagination", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations/c1/messages?limit=0",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_limit"
+        }
+      }
+    },
+    {
+      "name": "page-invalid-limit-over-max",
+      "tags": ["P1", "messages", "pagination", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations/c1/messages?limit=201",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_limit"
+        }
+      },
+      "notes": "limit 默认 50、上限 200（00-约定 v0.2 §8-2）。"
+    },
+    {
+      "name": "page-both-seq-anchors-400",
+      "tags": ["P1", "messages", "pagination", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations/c1/messages?beforeSeq=3&afterSeq=1",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_seq"
+        }
+      },
+      "notes": "beforeSeq/afterSeq 同时出现 → 400 invalid_seq（互斥优先于格式校验；草案 §4.5，N2 #5）。"
+    },
+    {
+      "name": "page-cursor-with-seq-anchor-400",
+      "tags": ["P1", "messages", "pagination", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations/c1/messages?beforeSeq=3&cursor=abc",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_cursor"
+        }
+      },
+      "notes": "cursor 与 seq 锚二选一；非法/同时出现 → invalid_cursor。"
+    },
+    {
+      "name": "page-nonmember-404",
+      "tags": ["P1", "messages", "pagination", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations/c2/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "conversation_not_found"
+        }
+      },
+      "notes": "B13 已冻结（草案 v1.1 §1.6）：不存在与非成员统一 404 conversation_not_found。"
+    },
+    {
+      "name": "page-nonexistent-404",
+      "tags": ["P1", "messages", "pagination", "negative"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations/c99/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "conversation_not_found"
+        }
+      }
+    },
+    {
+      "name": "unread-list-d1-before-read",
+      "tags": ["P1", "unread"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations?limit=50",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true
+      },
+      "asserts": [
+        "json.conversations.length == 2",
+        "json.conversations[0].conversationId == \"c2\"",
+        "json.conversations[0].readSeq == 2",
+        "json.conversations[0].lastSeq == 4",
+        "json.conversations[0].unread == 1",
+        "json.conversations[1].conversationId == \"c1\"",
+        "json.conversations[1].readSeq == 1",
+        "json.conversations[1].lastSeq == 3",
+        "json.conversations[1].unread == 1"
+      ],
+      "notes": "d1 视角：c2 的 seq3 是本人、seq4 是自己 agent（计入）→ unread=1；c1 的 seq2 是 acc0000000002（计入）、seq3 本人 → unread=1。若用 lastSeq-readSeq 会得 2，二者必须不同。"
+    },
+    {
+      "name": "unread-list-d2-before-read",
+      "tags": ["P1", "unread"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations?limit=50",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_d2}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true
+      },
+      "asserts": [
+        "json.conversations.length == 2",
+        "json.conversations[0].conversationId == \"c2\"",
+        "json.conversations[0].unread == 0",
+        "json.conversations[1].conversationId == \"c1\"",
+        "json.conversations[1].unread == 0"
+      ],
+      "notes": "未读按设备：d2 的 readSeq 已追平 lastSeq，d1 读不读不影响 d2。"
+    },
+    {
+      "name": "conversation-detail-c2-d1",
+      "tags": ["P1", "unread", "conversations"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations/c2",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "conversation": {
+            "conversationId": "c2",
+            "type": "dm_agent",
+            "lastSeq": 4,
+            "readSeq": 2,
+            "unread": 1,
+            "lastMessage": {
+              "messageId": "m7",
+              "seq": 4,
+              "sender": {
+                "kind": "agent",
+                "id": "a1",
+                "name": "小助"
+              },
+              "attachmentCount": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "read-receipt-c1-d1",
+      "tags": ["P1", "unread", "read-receipt"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c1/read",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "seq": 2
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "conversationId": "c1",
+          "readSeq": 2,
+          "lastSeq": 3,
+          "unread": 0
+        }
+      },
+      "notes": "readSeq = max(存储值, min(seq, lastSeq))；响应 unread 为当前设备、由服务端精确 count（c1 seq>2 只剩 seq3 本人消息 → 0）。"
+    },
+    {
+      "name": "sse-read-frame-to-other-device",
+      "tags": ["P1", "sse", "read-receipt"],
+      "sseListen": {
+        "token": "${token_acc0000000001_d2}",
+        "openBefore": "read-receipt-c1-d1",
+        "timeoutMs": 2000
+      },
+      "expect": {
+        "sse": [
+          {
+            "kind": "read",
+            "conversationId": "c1",
+            "readSeq": 2,
+            "deviceId": "d1"
+          }
+        ]
+      },
+      "asserts": [
+        "frames.read[0].at >= $now-5000 && frames.read[0].at <= $now+5000"
+      ],
+      "notes": "read 帧推给产生回执账号的同账号其它 app 连接（含 readSeq+deviceId），不跨账号。"
+    },
+    {
+      "name": "sse-no-read-frame-to-harness",
+      "tags": ["P1", "sse", "read-receipt", "harness"],
+      "sseListen": {
+        "token": "${token_acc0000000001_h1}",
+        "openBefore": "read-receipt-c1-d1",
+        "timeoutMs": 1500
+      },
+      "expect": {
+        "sse": []
+      },
+      "notes": "A7：read 帧不下发 harness；harness 连接在窗口内不得收到任何 read 帧。"
+    },
+    {
+      "name": "read-clamp-beyond-lastseq",
+      "tags": ["P1", "read-receipt"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c1/read",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "seq": 999
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "readSeq": 3,
+          "lastSeq": 3,
+          "unread": 0
+        }
+      },
+      "notes": "越界夹取到 lastSeq，不报错（客户端竞态宽容）。"
+    },
+    {
+      "name": "read-no-rollback",
+      "tags": ["P1", "read-receipt"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c1/read",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "seq": 1
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "readSeq": 3,
+          "lastSeq": 3,
+          "unread": 0
+        }
+      },
+      "notes": "允许上报更小值但游标不回退（与 v3 可回退不同）。"
+    },
+    {
+      "name": "read-dm-agent-counts-own-agent",
+      "tags": ["P1", "unread", "read-receipt"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c2/read",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "seq": 3
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "conversationId": "c2",
+          "readSeq": 3,
+          "lastSeq": 4,
+          "unread": 1
+        }
+      },
+      "notes": "readSeq=3 后只剩 seq4（自己 agent a1 的消息）→ unread=1：自己 agent 消息计入未读。"
+    },
+    {
+      "name": "read-c2-clamp-to-lastseq",
+      "tags": ["P1", "read-receipt"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c2/read",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "seq": 4
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "readSeq": 4,
+          "lastSeq": 4,
+          "unread": 0
+        }
+      }
+    },
+    {
+      "name": "read-d2-no-rollback",
+      "tags": ["P1", "read-receipt", "multi-device"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c2/read",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_d2}"
+        },
+        "json": {
+          "seq": 2
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true,
+        "json": {
+          "readSeq": 4,
+          "lastSeq": 4,
+          "unread": 0
+        }
+      },
+      "notes": "d2 存储值已是 4，上报 2 不回退；游标键 (accountId, deviceId, conversationId)。"
+    },
+    {
+      "name": "read-invalid-negative-seq",
+      "tags": ["P1", "read-receipt", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c2/read",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "seq": -1
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_seq"
+        }
+      }
+    },
+    {
+      "name": "read-invalid-text-seq",
+      "tags": ["P1", "read-receipt", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c2/read",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "seq": "abc"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_seq"
+        }
+      }
+    },
+    {
+      "name": "read-harness-role-403",
+      "tags": ["P1", "read-receipt", "negative", "harness"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c2/read",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_h1}"
+        },
+        "json": {
+          "seq": 4
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "forbidden_role"
+        }
+      },
+      "notes": "已读回执仅 app 可上报（A7）。"
+    },
+    {
+      "name": "read-nonmember-404",
+      "tags": ["P1", "read-receipt", "negative"],
+      "request": {
+        "method": "POST",
+        "path": "/conversations/c2/read",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        },
+        "json": {
+          "seq": 1
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "conversation_not_found"
+        }
+      },
+      "notes": "B13 已冻结（草案 v1.1 §1.6）：非成员 → 404 conversation_not_found。"
+    },
+    {
+      "name": "unread-list-after-read",
+      "tags": ["P1", "unread"],
+      "request": {
+        "method": "GET",
+        "path": "/conversations?limit=50",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true
+      },
+      "asserts": [
+        "json.conversations.length == 2",
+        "json.conversations[0].conversationId == \"c2\"",
+        "json.conversations[0].readSeq == 4",
+        "json.conversations[0].unread == 0",
+        "json.conversations[1].conversationId == \"c1\"",
+        "json.conversations[1].readSeq == 3",
+        "json.conversations[1].unread == 0"
+      ],
+      "notes": "回执后 d1 两会话未读归零；d2 不受影响（仍 0，见 multi-device 语义）。"
+    }
+  ]
+}

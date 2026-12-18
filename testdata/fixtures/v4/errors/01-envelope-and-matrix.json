@@ -1,0 +1,1625 @@
+{
+  "kind": "matrix",
+  "pack": "errors/01-envelope-and-matrix",
+  "fixturesVersion": "4.4.1",
+  "protocol": 4,
+  "phase": "P1",
+  "given": [
+    "seed/base"
+  ],
+  "matrixSource": "protocol-v4-草案.md §1.5（权威矩阵）；同一 code 只允许一个 HTTP status",
+  "assume": "矩阵对拍：每个 case 在独立的 fresh DB + seed/base.json 上执行；带 setup 的 case 由 harness 按 setup 调整前置状态（不可执行的 case 只做「status+code 映射」静态对拍，不跑活体）。",
+  "description": "失败信封与 §1.5 全量矩阵机器可读副本：{ok:false, code, message, details?} 形状、details 白名单/可选、不回显凭证、401/403/404/409/413/429/5xx 区分，以及各域代表码的 status/code 对拍（50+ 行）。",
+  "envelopeRules": {
+    "success": "{ok:true, ...业务字段}",
+    "failure": "{ok:false, code:<snake_case>, message:<中文用户文案>, details?:{...}}",
+    "detailsFields": [
+      "field",
+      "reason",
+      "resource",
+      "scope",
+      "limitBytes",
+      "usedBytes",
+      "quotaBytes",
+      "retryAfterMs"
+    ],
+    "detailsOptional": true,
+    "clientsMustTolerateUnknownDetailsKeys": true,
+    "retryAfterMsOnlyInDetails": true,
+    "retryAfterHeaderRequiredOn429And503": true,
+    "mustNotEcho": [
+      "token",
+      "pubkey",
+      "password",
+      "signature",
+      "messageText",
+      "authorization"
+    ],
+    "unauthorizedForbiddenNeverOnWire": [
+      "unauthorized",
+      "forbidden"
+    ]
+  },
+  "cases": [
+    {
+      "name": "env-error-basic",
+      "tags": [
+        "envelope"
+      ],
+      "probe": {
+        "method": "GET",
+        "path": "/auth/me"
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_token"
+        },
+        "jsonKeys": {
+          "required": [
+            "ok",
+            "code",
+            "message"
+          ],
+          "optional": [
+            "details"
+          ]
+        },
+        "jsonAbsent": [
+          "token",
+          "pubkey",
+          "password",
+          "signature",
+          "authorization"
+        ]
+      },
+      "asserts": [
+        "json.code =~ /^[a-z][a-z0-9_]*$/",
+        "json.message.length > 0"
+      ],
+      "notes": "失败信封最小形状；message 为中文用户文案，机读信息只放 code/details。"
+    },
+    {
+      "name": "env-details-absent-is-valid",
+      "tags": [
+        "envelope"
+      ],
+      "probe": {
+        "method": "POST",
+        "path": "/auth/challenge",
+        "json": {
+          "accountId": "acc0000000001",
+          "deviceId": "d1"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "ok": true
+      },
+      "notes": "成功响应无 code/message/details；客户端必须容忍 details 缺失（本 case 是反例守卫：不能把 details 变成必填）。"
+    },
+    {
+      "name": "env-429-retry-after",
+      "tags": [
+        "envelope",
+        "rate-limit"
+      ],
+      "setup": {
+        "action": "exhaustRateLimit",
+        "scope": "auth.challenge",
+        "accountId": "acc0000000001"
+      },
+      "probe": {
+        "method": "POST",
+        "path": "/auth/challenge",
+        "json": {
+          "accountId": "acc0000000001",
+          "deviceId": "d1"
+        }
+      },
+      "expect": {
+        "status": 429,
+        "ok": false,
+        "json": {
+          "code": "too_many_attempts"
+        },
+        "details": {
+          "retryAfterMs": "${anyInt}"
+        },
+        "headers": {
+          "Retry-After": "${anyIntAsString}"
+        },
+        "jsonAbsent": [
+          "retryAfterMs"
+        ]
+      },
+      "notes": "retryAfterMs 只放 details（顶层不得出现）；429 同时带 Retry-After 秒头。"
+    },
+    {
+      "name": "env-413-too-large-details",
+      "tags": [
+        "envelope",
+        "files"
+      ],
+      "probe": {
+        "method": "POST",
+        "path": "/attachments",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "big.bin"
+        },
+        "bodySynthetic": {
+          "length": 104857601
+        }
+      },
+      "expect": {
+        "status": 413,
+        "ok": false,
+        "json": {
+          "code": "too_large"
+        },
+        "details": {
+          "limitBytes": 104857600
+        }
+      },
+      "notes": "单文件字节超限 > 100 MiB；details.limitBytes 为服务端上限。"
+    },
+    {
+      "name": "env-413-quota-details",
+      "tags": [
+        "envelope",
+        "files"
+      ],
+      "setup": {
+        "action": "fillAttachmentQuota",
+        "accountId": "acc0000000001"
+      },
+      "probe": {
+        "method": "POST",
+        "path": "/attachments",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "quota.bin"
+        },
+        "bodyBase64": "AAECAw=="
+      },
+      "expect": {
+        "status": 413,
+        "ok": false,
+        "json": {
+          "code": "quota_exceeded"
+        },
+        "details": {
+          "scope": "attachments",
+          "quotaBytes": 1073741824
+        }
+      },
+      "asserts": [
+        "has(json.details.usedBytes)"
+      ]
+    },
+    {
+      "name": "env-404-resource-reason",
+      "tags": [
+        "envelope",
+        "files"
+      ],
+      "probe": {
+        "method": "GET",
+        "path": "/attachments/00000000000000000000000000000000",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        },
+        "details": {
+          "resource": "attachment"
+        }
+      },
+      "notes": "文件域 404 用 not_found + details.resource/reason，不用 file_not_found/file_expired（A13）。"
+    },
+    {
+      "name": "matrix-auth-invalid-json",
+      "domain": "auth",
+      "probe": {
+        "method": "POST",
+        "path": "/auth/register",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "bodyRaw": "{"
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_json"
+        }
+      }
+    },
+    {
+      "name": "matrix-auth-invalid-password",
+      "domain": "auth",
+      "probe": {
+        "method": "POST",
+        "path": "/auth/register",
+        "json": {
+          "password": "short",
+          "device": {
+            "pubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_password"
+        }
+      }
+    },
+    {
+      "name": "matrix-auth-invalid-roles-before-pubkey",
+      "domain": "auth",
+      "probe": {
+        "method": "POST",
+        "path": "/auth/device-requests",
+        "json": {
+          "accountId": "acc0000000001",
+          "roles": [
+            "admin"
+          ],
+          "device": {
+            "pubkey": "AAAA"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_roles"
+        }
+      },
+      "notes": "v0.4 §6.1 校验顺序：accountId → roles → 公钥 → proof → 设备名；roles 非法先于公钥非法 → 400 invalid_roles（旧 pairing-before-pubkey 随配对码链路删除）。"
+    },
+    {
+      "name": "matrix-auth-invalid-signature",
+      "domain": "auth",
+      "probe": {
+        "method": "POST",
+        "path": "/auth/login",
+        "json": {
+          "accountId": "acc0000000001",
+          "deviceId": "d1",
+          "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "at": 1766580000000,
+          "signature": "not-base64url!!"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_signature"
+        }
+      },
+      "notes": "签名结构非法（缺字段/非 base64url/非 64 字节）先于 nonce 与身份查询判 400 invalid_signature（草案 §2.3，N2 #7）；本 probe 的 nonce 亦未知，仍应报 invalid_signature。"
+    },
+    {
+      "name": "matrix-auth-device-request-not-found",
+      "domain": "auth",
+      "probe": {
+        "method": "GET",
+        "path": "/auth/device-requests/dr99",
+        "headers": {
+          "X-Device-Request-Token": "AAAAAAAAAAAAAAAAAAAAAA"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "device_request_not_found"
+        }
+      },
+      "notes": "v0.4 §6.3/§9.3：requestToken 错/缺/不存在一律 404 device_request_not_found（不区分，防枚举）。"
+    },
+    {
+      "name": "matrix-auth-invalid-confirm",
+      "domain": "auth",
+      "probe": {
+        "method": "POST",
+        "path": "/auth/account/delete",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "password": "correct-horse-9",
+          "confirmText": "delete"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_confirm"
+        }
+      }
+    },
+    {
+      "name": "matrix-auth-invalid-credentials",
+      "domain": "auth",
+      "probe": {
+        "method": "POST",
+        "path": "/auth/recover",
+        "json": {
+          "accountId": "acc0000000001",
+          "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "at": 0,
+          "signature": "",
+          "newPassword": "recovered-horse-11",
+          "newRecoveryPubkey": "2EE1VxdYDebL_i4J30_IJWSxsoWy605cWOTwRpYnH28",
+          "device": {
+            "pubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw"
+          }
+        }
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_credentials"
+        }
+      },
+      "notes": "v0.4 §9.3：恢复签名/challenge 错误统一 401 invalid_credentials（账号不存在/恢复公钥不匹配不区分）。"
+    },
+    {
+      "name": "matrix-auth-challenge-expired",
+      "domain": "auth",
+      "probe": {
+        "method": "POST",
+        "path": "/auth/login",
+        "json": {
+          "accountId": "acc0000000001",
+          "deviceId": "d1",
+          "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "at": 1766580000000,
+          "signature": "XLasSBGF6h4CvHRtyCJYyhhA2ooptf0r_J7qw5o9aQNoF2UiyDW_0q7N9hFSr3eANWMIuNEWC3WiNpmkVRbODw"
+        }
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "challenge_expired"
+        }
+      },
+      "notes": "nonce 未知/过期/已用/at 不符 统一 challenge_expired（不区分，防探测）。"
+    },
+    {
+      "name": "matrix-auth-invalid-token",
+      "domain": "auth",
+      "probe": {
+        "method": "GET",
+        "path": "/conversations",
+        "headers": {
+          "Authorization": "Bearer bad-token"
+        }
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "invalid_token"
+        }
+      }
+    },
+    {
+      "name": "matrix-auth-device-mismatch",
+      "domain": "auth",
+      "probe": {
+        "method": "GET",
+        "path": "/auth/me",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-Device-Id": "d2"
+        }
+      },
+      "expect": {
+        "status": 401,
+        "ok": false,
+        "json": {
+          "code": "device_mismatch"
+        }
+      }
+    },
+    {
+      "name": "matrix-auth-forbidden-role",
+      "domain": "auth",
+      "probe": {
+        "method": "DELETE",
+        "path": "/auth/devices/d1",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_h1}"
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "forbidden_role"
+        }
+      },
+      "notes": "app-only 端点（设备管理）由 harness token 调用 → 403 forbidden_role（v0.4 §7/§9.1）。"
+    },
+    {
+      "name": "matrix-auth-account-banned",
+      "domain": "auth",
+      "setup": {
+        "action": "adminBan",
+        "accountId": "acc0000000003"
+      },
+      "mocks": {
+        "clockMs": 1766580000000,
+        "challenge": {
+          "nonce": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+          "at": 1766580000000,
+          "expiresAt": 1766580120000
+        }
+      },
+      "probe": {
+        "method": "POST",
+        "path": "/auth/login",
+        "json": {
+          "accountId": "acc0000000003",
+          "deviceId": "d5",
+          "nonce": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+          "at": 1766580000000
+        }
+      },
+      "signWith": {
+        "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "canonical": "pod-v4-login\nacc0000000003\nd5\napp\nAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA\n1766580000000",
+        "inject": "probe.json.signature"
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "account_banned"
+        }
+      },
+      "notes": "验签通过后才返回具体状态（401 先于 403 顺序）；token 已删但仍可通过验证挑战拿到 403 account_banned（v0.4 §9.3）。"
+    },
+    {
+      "name": "matrix-auth-registration-closed",
+      "domain": "auth",
+      "setup": {
+        "action": "config",
+        "config": {
+          "registration.mode": "closed"
+        }
+      },
+      "probe": {
+        "method": "POST",
+        "path": "/auth/register",
+        "json": {
+          "password": "correct-horse-9",
+          "device": {
+            "pubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw"
+          }
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "registration_closed"
+        }
+      }
+    },
+    {
+      "name": "matrix-auth-device-not-found",
+      "domain": "auth",
+      "probe": {
+        "method": "PATCH",
+        "path": "/auth/devices/d99",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "name": "改名"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "device_not_found"
+        }
+      }
+    },
+    {
+      "name": "matrix-auth-device-limit-reached",
+      "domain": "auth",
+      "setup": {
+        "action": "fillDeviceLimit",
+        "accountId": "acc0000000001",
+        "count": 10
+      },
+      "mocks": {
+        "clockMs": 1766580000000
+      },
+      "probe": {
+        "method": "POST",
+        "path": "/auth/device-requests",
+        "json": {
+          "accountId": "acc0000000001",
+          "roles": [
+            "harness"
+          ],
+          "device": {
+            "pubkey": "xA9MdIDOWRFlFNUJcLPvr63O5tE928p2a8XX5_qkx78",
+            "platform": "linux"
+          },
+          "proof": {
+            "at": 1766580000000
+          }
+        }
+      },
+      "signWith": {
+        "seedHex": "bf6c4879e50b1a4fd1430ecd7dafdd6d7ad3350ab5e8800fe98425afe1a107ae",
+        "canonical": "pod-v4-device-request\nacc0000000001\nharness\nxA9MdIDOWRFlFNUJcLPvr63O5tE928p2a8XX5_qkx78\n1766580000000",
+        "inject": "probe.json.proof.signature"
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "device_limit_reached"
+        }
+      },
+      "notes": "v0.4 §7：设备上限默认 10，创建 pending 事务内校验 → 409 device_limit_reached（替代已删除的 /auth/pairings）。"
+    },
+    {
+      "name": "matrix-auth-too-many-attempts",
+      "domain": "auth",
+      "setup": {
+        "action": "exhaustRateLimit",
+        "scope": "auth.challenge",
+        "accountId": "acc0000000001"
+      },
+      "probe": {
+        "method": "POST",
+        "path": "/auth/challenge",
+        "json": {
+          "accountId": "acc0000000001",
+          "deviceId": "d1"
+        }
+      },
+      "expect": {
+        "status": 429,
+        "ok": false,
+        "json": {
+          "code": "too_many_attempts"
+        }
+      }
+    },
+    {
+      "name": "matrix-auth-invalid-proof",
+      "domain": "auth",
+      "probe": {
+        "method": "POST",
+        "path": "/auth/device-requests",
+        "json": {
+          "accountId": "acc0000000001",
+          "roles": [
+            "harness"
+          ],
+          "device": {
+            "pubkey": "xA9MdIDOWRFlFNUJcLPvr63O5tE928p2a8XX5_qkx78",
+            "platform": "linux"
+          },
+          "proof": {
+            "at": "$now",
+            "signature": "19Fp8DF3WsG-q5UAXS7totkP1bFhqhun0rQWGfUywU190BFtDnHIEAc8gBMeyb4FP-CMjDd9RS4rpy7k5B1hBw"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_proof"
+        }
+      },
+      "notes": "v0.4 §6.1/§9.3：新设备 proof 必须由 newDevicePubkey 对应私钥签（at ±120s）；签名不匹配 → 400 invalid_proof。"
+    },
+    {
+      "name": "matrix-auth-invalid-recovery-pubkey",
+      "domain": "auth",
+      "probe": {
+        "method": "POST",
+        "path": "/auth/recover/challenge",
+        "json": {
+          "accountId": "acc0000000001",
+          "newDevicePubkey": "xA9MdIDOWRFlFNUJcLPvr63O5tE928p2a8XX5_qkx78",
+          "newRecoveryPubkey": "AAAA",
+          "newPasswordHash": "49bb1992623000d715b1c0f18ce9b64c0a38b525e8b4fb9d2d82855b0f422be1"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_recovery_pubkey"
+        }
+      },
+      "notes": "v0.4 §3.3/§9.3：恢复 challenge 的 newRecoveryPubkey 必须是 32 字节 Ed25519 公钥 → 400 invalid_recovery_pubkey。"
+    },
+    {
+      "name": "matrix-auth-device-request-exists",
+      "domain": "auth",
+      "setup": {
+        "action": "fillDeviceRequests",
+        "accountId": "acc0000000001",
+        "pending": [
+          {
+            "pubkey": "UhST-UNwBXzw2ffOngZfrDVlrz9vjJZCxXSxRu8RF38",
+            "fp": "a27dcfccb03e2355",
+            "roles": [
+              "harness"
+            ],
+            "name": "填充 pending A",
+            "platform": "linux"
+          },
+          {
+            "pubkey": "xA9MdIDOWRFlFNUJcLPvr63O5tE928p2a8XX5_qkx78",
+            "fp": "6cf8a643171b990c",
+            "roles": [
+              "harness"
+            ],
+            "name": "填充 pending B",
+            "platform": "linux"
+          }
+        ]
+      },
+      "mocks": {
+        "clockMs": 1766580000000
+      },
+      "probe": {
+        "method": "POST",
+        "path": "/auth/device-requests",
+        "json": {
+          "accountId": "acc0000000001",
+          "roles": [
+            "harness"
+          ],
+          "device": {
+            "pubkey": "0IIfSuC8vST9i45aDNhwwwxn8cCeJhsIK2tH1nO7N6I",
+            "platform": "linux"
+          },
+          "proof": {
+            "at": 1766580000000
+          }
+        }
+      },
+      "signWith": {
+        "seedHex": "f957a02c46fb2bb6f466c081d31e4c363452c3044ce1556dc3cfaf914d0c0f7b",
+        "canonical": "pod-v4-device-request\nacc0000000001\nharness\n0IIfSuC8vST9i45aDNhwwwxn8cCeJhsIK2tH1nO7N6I\n1766580000000",
+        "inject": "probe.json.proof.signature"
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "device_request_exists"
+        }
+      },
+      "notes": "v0.4 §6.1/§9.3：同账号 pending ≤2，超限 → 409 device_request_exists（同公钥不同 roles 也同码）。"
+    },
+    {
+      "name": "matrix-auth-device-already-registered",
+      "domain": "auth",
+      "setup": {
+        "action": "revokeDevice",
+        "deviceId": "d2"
+      },
+      "mocks": {
+        "clockMs": 1766580000000
+      },
+      "probe": {
+        "method": "POST",
+        "path": "/auth/device-requests",
+        "json": {
+          "accountId": "acc0000000001",
+          "roles": [
+            "harness"
+          ],
+          "device": {
+            "pubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+            "platform": "linux"
+          },
+          "proof": {
+            "at": 1766580000000
+          }
+        }
+      },
+      "signWith": {
+        "seedHex": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+        "canonical": "pod-v4-device-request\nacc0000000001\nharness\nPUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw\n1766580000000",
+        "inject": "probe.json.proof.signature"
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "device_already_registered"
+        }
+      },
+      "notes": "v0.4 §9.2/§9.3：同账号公钥唯一；已吊销设备公钥再入网 → 409 device_already_registered。"
+    },
+    {
+      "name": "matrix-auth-forbidden-device",
+      "domain": "auth",
+      "setup": {
+        "action": "removeDeviceRole",
+        "deviceId": "d2",
+        "role": "app"
+      },
+      "probe": {
+        "method": "GET",
+        "path": "/auth/device-requests",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_d2}"
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "forbidden_device"
+        }
+      },
+      "notes": "v0.4 §9.3：token 角色为 app 但设备已无 app 角色行（device_roles 被撤）→ 403 forbidden_device（与 forbidden_role 区分）。"
+    },
+    {
+      "name": "matrix-auth-removed-pairing-endpoint",
+      "domain": "auth",
+      "probe": {
+        "method": "POST",
+        "path": "/auth/pairings",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {}
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        }
+      },
+      "notes": "v0.4 §9.1：POST /auth/pairings 不再提供（配对码链路删除）→ 404 not_found。"
+    },
+    {
+      "name": "matrix-auth-removed-device-register-endpoint",
+      "domain": "auth",
+      "probe": {
+        "method": "POST",
+        "path": "/auth/devices",
+        "json": {
+          "pairingCode": "AAAA-AAAA"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        }
+      },
+      "notes": "v0.4 §9.1：POST /auth/devices（凭配对码增补设备）不再提供 → 404 not_found；新设备唯一路径是 device-requests。"
+    },
+    {
+      "name": "matrix-social-invalid-account-id",
+      "domain": "social",
+      "probe": {
+        "method": "POST",
+        "path": "/friends/requests",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "targetAccountId": "abc"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_account_id"
+        }
+      }
+    },
+    {
+      "name": "matrix-social-self-relation",
+      "domain": "social",
+      "probe": {
+        "method": "POST",
+        "path": "/friends/requests",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "targetAccountId": "acc0000000001"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "self_relation"
+        }
+      }
+    },
+    {
+      "name": "matrix-social-dm-not-allowed",
+      "domain": "social",
+      "probe": {
+        "method": "POST",
+        "path": "/conversations",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "type": "dm_user",
+          "peerAccountId": "acc0000000003"
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "dm_not_allowed"
+        }
+      },
+      "notes": "acc0000000001↔acc0000000003 不是好友；统一 403 dm_not_allowed，不区分原因（A1）。"
+    },
+    {
+      "name": "matrix-social-target-unavailable",
+      "domain": "social",
+      "probe": {
+        "method": "POST",
+        "path": "/friends/requests",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "targetAccountId": "acc0000000099"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "target_unavailable"
+        }
+      }
+    },
+    {
+      "name": "matrix-social-already-friends",
+      "domain": "social",
+      "probe": {
+        "method": "POST",
+        "path": "/friends/requests",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "targetAccountId": "acc0000000002"
+        }
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "already_friends"
+        }
+      }
+    },
+    {
+      "name": "matrix-conv-empty-message",
+      "domain": "conversations",
+      "probe": {
+        "method": "POST",
+        "path": "/conversations/c1/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-e1",
+          "text": "",
+          "attachments": []
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "empty_message"
+        }
+      }
+    },
+    {
+      "name": "matrix-conv-text-too-long",
+      "domain": "conversations",
+      "probe": {
+        "method": "POST",
+        "path": "/conversations/c1/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-e2",
+          "text": "${longText4001}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "text_too_long"
+        }
+      }
+    },
+    {
+      "name": "matrix-conv-invalid-seq",
+      "domain": "conversations",
+      "probe": {
+        "method": "GET",
+        "path": "/conversations/c1/messages?beforeSeq=-1",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_seq"
+        }
+      }
+    },
+    {
+      "name": "matrix-conv-invalid-limit",
+      "domain": "conversations",
+      "probe": {
+        "method": "GET",
+        "path": "/conversations?limit=0",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_limit"
+        }
+      }
+    },
+    {
+      "name": "matrix-conv-invalid-cursor",
+      "domain": "conversations",
+      "probe": {
+        "method": "GET",
+        "path": "/conversations?cursor=not-a-cursor",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_cursor"
+        }
+      }
+    },
+    {
+      "name": "matrix-conv-missing-client-msg-id",
+      "domain": "conversations",
+      "probe": {
+        "method": "POST",
+        "path": "/conversations/c1/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "text": "无幂等键"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "missing_client_msg_id"
+        }
+      }
+    },
+    {
+      "name": "matrix-conv-conversation-read-only",
+      "domain": "conversations",
+      "setup": {
+        "action": "makeConversationReadOnly",
+        "conversationId": "c1",
+        "reason": "friendship_removed"
+      },
+      "probe": {
+        "method": "POST",
+        "path": "/conversations/c1/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-e3",
+          "text": "已删除好友"
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "conversation_read_only"
+        }
+      },
+      "notes": "好友删除/拉黑后的既有 dm_user、agent 删除后的 dm_agent → 403 conversation_read_only（A1）。"
+    },
+    {
+      "name": "matrix-conv-agent-visibility-denied",
+      "domain": "conversations",
+      "probe": {
+        "method": "POST",
+        "path": "/conversations",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        },
+        "json": {
+          "type": "dm_agent",
+          "agentId": "a2"
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "agent_visibility_denied"
+        }
+      }
+    },
+    {
+      "name": "matrix-conv-not-member-harness-asagent",
+      "domain": "conversations",
+      "probe": {
+        "method": "POST",
+        "path": "/conversations/c2/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_h1}"
+        },
+        "json": {
+          "clientMsgId": "cmid-nm1",
+          "text": "越权 agent",
+          "asAgentId": "a2"
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "not_member"
+        }
+      },
+      "notes": "B13 冻结口径：403 not_member 仅用于 harness 以 asAgentId 指定「未 attach 或非本会话成员」的 agent；a2 已 attach 到 h1 但不是 c2 成员。"
+    },
+    {
+      "name": "matrix-conv-conversation-not-found",
+      "domain": "conversations",
+      "probe": {
+        "method": "GET",
+        "path": "/conversations/c99",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "conversation_not_found"
+        }
+      }
+    },
+    {
+      "name": "matrix-conv-idempotency-conflict",
+      "domain": "conversations",
+      "setup": {
+        "action": "seedIdempotencyKey",
+        "accountId": "acc0000000001",
+        "clientMsgId": "cmid-dup",
+        "conversationId": "c1",
+        "text": "原始正文"
+      },
+      "probe": {
+        "method": "POST",
+        "path": "/conversations/c1/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-dup",
+          "text": "不同正文"
+        }
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "idempotency_conflict"
+        }
+      }
+    },
+    {
+      "name": "matrix-conv-payload-too-large",
+      "domain": "conversations",
+      "probe": {
+        "method": "POST",
+        "path": "/conversations/c1/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "bodySynthetic": {
+          "length": 1048577
+        }
+      },
+      "expect": {
+        "status": 413,
+        "ok": false,
+        "json": {
+          "code": "payload_too_large"
+        }
+      },
+      "notes": "JSON body > 1 MiB → 413 payload_too_large（与 invalid_json 区分，A13）。"
+    },
+    {
+      "name": "matrix-conv-rate-limited",
+      "domain": "conversations",
+      "setup": {
+        "action": "exhaustRateLimit",
+        "scope": "messages.send",
+        "accountId": "acc0000000001"
+      },
+      "probe": {
+        "method": "POST",
+        "path": "/conversations/c1/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-rl",
+          "text": "超频"
+        }
+      },
+      "expect": {
+        "status": 429,
+        "ok": false,
+        "json": {
+          "code": "rate_limited"
+        },
+        "details": {
+          "retryAfterMs": "${anyInt}"
+        }
+      },
+      "notes": "发送限流默认 30 条/10s/账号、15 条/10s/设备（可配）；typing 超频同码。"
+    },
+    {
+      "name": "matrix-conv-too-many-connections",
+      "domain": "conversations",
+      "setup": {
+        "action": "fillConnectionLimit",
+        "accountId": "acc0000000001",
+        "count": 10
+      },
+      "probe": {
+        "method": "GET",
+        "path": "/stream",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 429,
+        "ok": false,
+        "json": {
+          "code": "too_many_connections"
+        }
+      },
+      "notes": "连接上限 10/2/2；建连超限用 429（不是 closed reason）。"
+    },
+    {
+      "name": "matrix-group-invalid-mentions",
+      "domain": "groups",
+      "probe": {
+        "method": "POST",
+        "path": "/conversations/c1/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-g1",
+          "text": "dm_user 带 mention",
+          "mentions": [
+            {
+              "kind": "account",
+              "id": "acc0000000002"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_mentions"
+        }
+      },
+      "notes": "非适用会话携带 mentions → 400 invalid_mentions（dm_user 恒空，A3）。"
+    },
+    {
+      "name": "matrix-group-too-many-mentions",
+      "domain": "groups",
+      "setup": {
+        "action": "createGroup",
+        "conversationId": "g1",
+        "owner": "acc0000000001"
+      },
+      "probe": {
+        "method": "POST",
+        "path": "/conversations/g1/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        },
+        "json": {
+          "clientMsgId": "cmid-g2",
+          "text": "超量 mention",
+          "mentions": "${tooManyMentions33}"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "too_many_mentions"
+        }
+      },
+      "notes": "mentions 上限 32；${tooManyMentions33} 为 33 个 MemberRef（harness 生成）。"
+    },
+    {
+      "name": "matrix-group-not-group-owner",
+      "domain": "groups",
+      "setup": {
+        "action": "createGroup",
+        "conversationId": "g1",
+        "owner": "acc0000000001",
+        "members": [
+          "acc0000000002"
+        ]
+      },
+      "probe": {
+        "method": "PATCH",
+        "path": "/groups/g1/settings",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000002}"
+        },
+        "json": {
+          "maxMembers": 10
+        }
+      },
+      "expect": {
+        "status": 403,
+        "ok": false,
+        "json": {
+          "code": "not_group_owner"
+        }
+      }
+    },
+    {
+      "name": "matrix-group-group-not-found",
+      "domain": "groups",
+      "probe": {
+        "method": "GET",
+        "path": "/groups/g99",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "group_not_found"
+        }
+      }
+    },
+    {
+      "name": "matrix-group-member-not-found",
+      "domain": "groups",
+      "setup": {
+        "action": "createGroup",
+        "conversationId": "g1",
+        "owner": "acc0000000001"
+      },
+      "probe": {
+        "method": "DELETE",
+        "path": "/groups/g1/members/acc0000000002",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "member_not_found"
+        }
+      },
+      "notes": "A2：群内目标成员不在群 → 404 member_not_found（不是 404 not_member）。"
+    },
+    {
+      "name": "matrix-harness-missing-agent",
+      "domain": "harness",
+      "probe": {
+        "method": "POST",
+        "path": "/conversations/c2/messages",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_h1}"
+        },
+        "json": {
+          "clientMsgId": "cmid-h1",
+          "text": "harness 缺 agentId"
+        }
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "missing_agent"
+        }
+      }
+    },
+    {
+      "name": "matrix-harness-not-found",
+      "domain": "harness",
+      "probe": {
+        "method": "GET",
+        "path": "/harnesses/h99",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "harness_not_found"
+        }
+      }
+    },
+    {
+      "name": "matrix-harness-agent-already-attached",
+      "domain": "harness",
+      "setup": {
+        "action": "createSecondHarness",
+        "accountId": "acc0000000001",
+        "harnessId": "h2",
+        "provides": {
+          "token_acc0000000001_h2": "setup 创建的 h2 的一次性 harness token（harness 注入）"
+        }
+      },
+      "probe": {
+        "method": "POST",
+        "path": "/agents/a1/attach",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001_h2}"
+        }
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "agent_already_attached"
+        }
+      },
+      "notes": "a1 已 attach 到 h1；他 harness attach → 409（body 带 currentHarnessId），不做自动 detach（B11）。"
+    },
+    {
+      "name": "matrix-files-invalid-request",
+      "domain": "files",
+      "probe": {
+        "method": "POST",
+        "path": "/attachments",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "Content-Length": "3"
+        },
+        "bodyBase64": "AAEC"
+      },
+      "expect": {
+        "status": 400,
+        "ok": false,
+        "json": {
+          "code": "invalid_request"
+        }
+      },
+      "notes": "缺 X-File-Name → 400 invalid_request（details.field 建议为头名）；文件域参数/头非法统一 invalid_request。"
+    },
+    {
+      "name": "matrix-files-not-found",
+      "domain": "files",
+      "probe": {
+        "method": "GET",
+        "path": "/drive/files/00000000000000000000000000000000",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        },
+        "details": {
+          "resource": "drive_file"
+        }
+      }
+    },
+    {
+      "name": "matrix-files-conflict",
+      "domain": "files",
+      "setup": {
+        "action": "createAttachedAttachment",
+        "accountId": "acc0000000001",
+        "attachmentId": "0123456789abcdef0123456789abcdef"
+      },
+      "probe": {
+        "method": "DELETE",
+        "path": "/attachments/0123456789abcdef0123456789abcdef",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 409,
+        "ok": false,
+        "json": {
+          "code": "conflict"
+        },
+        "details": {
+          "reason": "attachment_in_use"
+        }
+      },
+      "notes": "文件域 409 conflict + details.reason（如 attachment_in_use / attachment_already_used）。"
+    },
+    {
+      "name": "matrix-files-unavailable",
+      "domain": "files",
+      "setup": {
+        "action": "setReadOnlyMode",
+        "enabled": true
+      },
+      "probe": {
+        "method": "POST",
+        "path": "/attachments",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "a.txt",
+          "Content-Length": "3"
+        },
+        "bodyBase64": "AAEC"
+      },
+      "expect": {
+        "status": 503,
+        "ok": false,
+        "json": {
+          "code": "unavailable"
+        },
+        "details": {
+          "retryAfterMs": "${anyInt}"
+        },
+        "headers": {
+          "Retry-After": "${anyIntAsString}"
+        }
+      }
+    },
+    {
+      "name": "matrix-files-storage-full",
+      "domain": "files",
+      "setup": {
+        "action": "setStorageFull",
+        "thresholdPercent": 80
+      },
+      "probe": {
+        "method": "POST",
+        "path": "/drive/files",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}",
+          "X-File-Name": "a.txt",
+          "Content-Length": "3"
+        },
+        "bodyBase64": "AAEC"
+      },
+      "expect": {
+        "status": 507,
+        "ok": false,
+        "json": {
+          "code": "storage_full"
+        }
+      },
+      "notes": "全局磁盘水位拒绝上传用 507 storage_full；账号配额不足用 413 quota_exceeded。"
+    },
+    {
+      "name": "matrix-files-internal",
+      "domain": "files",
+      "setup": {
+        "action": "faultInject",
+        "component": "store",
+        "error": "io_error"
+      },
+      "probe": {
+        "method": "GET",
+        "path": "/drive",
+        "headers": {
+          "Authorization": "Bearer ${token_acc0000000001}"
+        }
+      },
+      "expect": {
+        "status": 500,
+        "ok": false,
+        "json": {
+          "code": "internal"
+        },
+        "jsonAbsent": [
+          "stack",
+          "detail",
+          "error"
+        ]
+      },
+      "notes": "未预期异常对外的 code 统一 internal，不暴露内部细节（服务端日志另记）。"
+    },
+    {
+      "name": "matrix-generic-unknown-route",
+      "domain": "generic",
+      "probe": {
+        "method": "GET",
+        "path": "/not-a-real-endpoint"
+      },
+      "expect": {
+        "status": 404,
+        "ok": false,
+        "json": {
+          "code": "not_found"
+        }
+      },
+      "notes": "未知路由统一 404 not_found（无版本前缀，不返回 HTML）。"
+    }
+  ]
+}
