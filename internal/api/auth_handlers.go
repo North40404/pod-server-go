@@ -369,6 +369,53 @@ func (h *AuthHandlers) Me(w http.ResponseWriter, r *http.Request) {
 	h.server.writeJSON(w, r, http.StatusOK, meResponse{OK: true, MeResult: *result})
 }
 
+// updateProfilePayload 是 PATCH /auth/me 的原样 JSON 字段（区分缺失与类型错误）。
+type updateProfilePayload struct {
+	Nickname json.RawMessage `json:"nickname"`
+	Avatar   json.RawMessage `json:"avatar"`
+}
+
+// updateProfileResponse 是 PATCH /auth/me 成功响应：{ok:true, account: AccountDTO}。
+type updateProfileResponse struct {
+	OK bool `json:"ok"`
+	auth.UpdateProfileResult
+}
+
+// UpdateProfile 是 PATCH /auth/me：app 本人更新昵称/头像（两个字段可选但至少一项；app-only）。
+func (h *AuthHandlers) UpdateProfile(w http.ResponseWriter, r *http.Request) {
+	principal, ok := h.principal(w, r)
+	if !ok {
+		return
+	}
+	var payload updateProfilePayload
+	if !h.decodeJSON(w, r, &payload) {
+		return
+	}
+	input := auth.UpdateProfileInput{}
+	if rawPresent(payload.Nickname) {
+		var value string
+		if err := json.Unmarshal(payload.Nickname, &value); err != nil {
+			h.writeAuthError(w, r, &auth.Error{Code: auth.CodeInvalidNickname, Message: "昵称需为 1–32 个字符"})
+			return
+		}
+		input.Nickname = &value
+	}
+	if rawPresent(payload.Avatar) {
+		var value string
+		if err := json.Unmarshal(payload.Avatar, &value); err != nil {
+			h.writeAuthError(w, r, &auth.Error{Code: auth.CodeInvalidAvatar, Message: "头像格式不正确"})
+			return
+		}
+		input.Avatar = &value
+	}
+	result, authErr := h.service.UpdateProfile(r.Context(), principal, input)
+	if authErr != nil {
+		h.writeAuthError(w, r, authErr)
+		return
+	}
+	h.server.writeJSON(w, r, http.StatusOK, updateProfileResponse{OK: true, UpdateProfileResult: *result})
+}
+
 // recoverChallengeResponse 是 POST /auth/recover/challenge 成功响应。
 type recoverChallengeResponse struct {
 	OK bool `json:"ok"`

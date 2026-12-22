@@ -45,6 +45,24 @@ const (
 	DefaultDriveListLimitMax              = 200
 )
 
+// 消息保留清理默认值（服务端 retention 提案：cleanup 为新默认，full 为显式 opt-out）。
+const (
+	RetentionModeCleanup = "cleanup"
+	RetentionModeFull    = "full"
+
+	DefaultRetentionMode                       = RetentionModeCleanup
+	DefaultRetentionMaxMessagesPerConversation = 1000
+	DefaultRetentionMaxAgeDays                 = 30
+	DefaultRetentionSweepIntervalMinutes       = 60
+	DefaultRetentionBatchSize                  = 500
+	// RetentionMaxBatchSize 是单次事务删除消息行的硬上限（S2 §7.1.5）。
+	RetentionMaxBatchSize = 500
+
+	// DefaultGroupHardMaxMembers 是群聊一期服务端可配置的成员硬上限（account+agent 合计）。
+	// 群自身 maxMembers 一期固定 50；实际加入上限 = min(50, 硬上限)。
+	DefaultGroupHardMaxMembers = 200
+)
+
 // 磁盘水位默认值（server/05 §3.4；blockRatio=1.0 表示仅告警、不拒绝上传）。
 const (
 	DefaultDiskWarnRatio     = 0.80
@@ -80,6 +98,11 @@ type Config struct {
 	Limits Limits `json:"limits"`
 	// Disk 是磁盘水位阈值，供 /readyz 的 disk 检查使用（Batch 2）。
 	Disk Disk `json:"disk"`
+	// Retention 是消息保留清理策略（服务端权威；默认 cleanup，full 显式 opt-out）。
+	Retention Retention `json:"retention"`
+	// GroupMaxMembers 是群聊服务端硬上限（account+agent 合计，默认 200；一期群本身上限固定 50）。
+	// 只能服务端配置，不是群主可调；不改既有 /info.limits 协议形状。
+	GroupMaxMembers int `json:"groupMaxMembers"`
 	// Log 是日志配置。
 	Log Log `json:"log"`
 }
@@ -163,6 +186,21 @@ type DriveListLimit struct {
 	Max int `json:"max"`
 }
 
+// Retention 是服务端消息保留清理策略。mode=cleanup 时由后台 worker 按两阈值删最旧连续前缀；
+// mode=full 表示显式 opt-out（永不按阈值删消息）。阈值 0 表示该维度不限。
+type Retention struct {
+	// Mode 取值 cleanup | full，默认 cleanup。
+	Mode string `json:"mode"`
+	// MaxMessagesPerConversation 是每会话最多保留的消息条数，默认 1000；0=不限。
+	MaxMessagesPerConversation int `json:"maxMessagesPerConversation"`
+	// MaxAgeDays 是按消息 at 超过 N 天清理的阈值，默认 30；0=不限。
+	MaxAgeDays int `json:"maxAgeDays"`
+	// SweepIntervalMinutes 是后台扫描间隔（分钟），默认 60。
+	SweepIntervalMinutes int `json:"sweepIntervalMinutes"`
+	// BatchSize 是单事务最多删除的消息行数，默认 500，硬上限 500。
+	BatchSize int `json:"batchSize"`
+}
+
 // Disk 是磁盘水位阈值（比例 0-1；供 /readyz 的 disk 检查使用）。
 type Disk struct {
 	// WarnRatio 是告警水位，默认 0.80。
@@ -227,7 +265,15 @@ func Default() Config {
 			BlockRatio:    DefaultDiskBlockRatio,
 			CriticalRatio: DefaultDiskCriticalRatio,
 		},
-		Log: Log{Level: DefaultLogLevel, Format: DefaultLogFormat},
+		Retention: Retention{
+			Mode:                       DefaultRetentionMode,
+			MaxMessagesPerConversation: DefaultRetentionMaxMessagesPerConversation,
+			MaxAgeDays:                 DefaultRetentionMaxAgeDays,
+			SweepIntervalMinutes:       DefaultRetentionSweepIntervalMinutes,
+			BatchSize:                  DefaultRetentionBatchSize,
+		},
+		GroupMaxMembers: DefaultGroupHardMaxMembers,
+		Log:             Log{Level: DefaultLogLevel, Format: DefaultLogFormat},
 	}
 }
 
@@ -408,6 +454,31 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("配置校验失败：log.format=%q 必须是 json / text 之一", c.Log.Format)
 	}
 
+	switch c.Retention.Mode {
+	case RetentionModeCleanup, RetentionModeFull:
+	default:
+		return fmt.Errorf("配置校验失败：retention.mode=%q 必须是 %s / %s 之一", c.Retention.Mode, RetentionModeCleanup, RetentionModeFull)
+	}
+	if c.Retention.MaxMessagesPerConversation < 0 {
+		return fmt.Errorf("配置校验失败：retention.maxMessagesPerConversation=%d 不能为负数（0 表示不限）", c.Retention.MaxMessagesPerConversation)
+	}
+	if c.Retention.MaxAgeDays < 0 || c.Retention.MaxAgeDays > 36500 {
+		return fmt.Errorf("配置校验失败：retention.maxAgeDays=%d 超出 0-36500", c.Retention.MaxAgeDays)
+	}
+	if c.Retention.SweepIntervalMinutes < 1 {
+		return fmt.Errorf("配置校验失败：retention.sweepIntervalMinutes=%d 必须 ≥1", c.Retention.SweepIntervalMinutes)
+	}
+	if c.Retention.BatchSize < 1 || c.Retention.BatchSize > RetentionMaxBatchSize {
+		return fmt.Errorf("配置校验失败：retention.batchSize=%d 超出 1-%d", c.Retention.BatchSize, RetentionMaxBatchSize)
+	}
+	if c.Retention.Mode == RetentionModeCleanup && c.Retention.MaxMessagesPerConversation == 0 && c.Retention.MaxAgeDays == 0 {
+		return fmt.Errorf("配置校验失败：retention.mode=cleanup 时 maxMessagesPerConversation 与 maxAgeDays 不能同时为 0")
+	}
+
+	if c.GroupMaxMembers < 1 || c.GroupMaxMembers > 10000 {
+		return fmt.Errorf("配置校验失败：groupMaxMembers=%d 超出 1-10000（默认 %d）", c.GroupMaxMembers, DefaultGroupHardMaxMembers)
+	}
+
 	if c.AdminKey != "" && len(c.AdminKey) < 16 {
 		return fmt.Errorf("配置校验失败：adminKey 至少 16 个字符（留空表示 admin 面关闭）")
 	}
@@ -458,6 +529,15 @@ func (c *Config) applyEnv() ([]string, error) {
 			c.Log.Format = strings.ToLower(value)
 			return nil
 		}},
+		{"POD_SERVER_RETENTION_MODE", func(value string) error {
+			c.Retention.Mode = strings.ToLower(value)
+			return nil
+		}},
+		{"POD_SERVER_RETENTION_MAX_MESSAGES_PER_CONVERSATION", intBinding(&c.Retention.MaxMessagesPerConversation)},
+		{"POD_SERVER_RETENTION_MAX_AGE_DAYS", intBinding(&c.Retention.MaxAgeDays)},
+		{"POD_SERVER_RETENTION_SWEEP_INTERVAL_MINUTES", intBinding(&c.Retention.SweepIntervalMinutes)},
+		{"POD_SERVER_RETENTION_BATCH_SIZE", intBinding(&c.Retention.BatchSize)},
+		{"POD_SERVER_GROUP_MAX_MEMBERS", intBinding(&c.GroupMaxMembers)},
 	}
 
 	applied := make([]string, 0, len(bindings))

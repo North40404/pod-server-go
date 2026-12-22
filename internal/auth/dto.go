@@ -32,6 +32,17 @@ func NewAccountDTO(account *store.Account) AccountDTO {
 	}
 }
 
+// UpdateProfileInput 是 PATCH /auth/me 的已解码入参（nil 表示不修改该字段；两者至少一项非 nil）。
+type UpdateProfileInput struct {
+	Nickname *string
+	Avatar   *string
+}
+
+// UpdateProfileResult 是 PATCH /auth/me 成功响应业务字段（成功信封补 ok:true）。
+type UpdateProfileResult struct {
+	Account AccountDTO `json:"account"`
+}
+
 // DeviceInfoDTO 是设备公开字段（01 §3.1 DeviceInfo；pubkey 永不回显）。
 type DeviceInfoDTO struct {
 	// DeviceID 是设备 ID（d{n}）。

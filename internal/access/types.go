@@ -41,8 +41,8 @@ const (
 	MaxHarnessNameChars    = 64
 	MaxHarnessVersionChars = 64
 	MaxAgentNameChars      = 32
-	// MaxAvatarBytes 是头像字段上限（06 分册；R1 只做长度兜底）。
-	MaxAvatarBytes = 65535
+	// MaxAvatarBytes 是头像字段上限（06 分册；R1 只做长度兜底）；与 domain 共享同一常量。
+	MaxAvatarBytes = domain.MaxAvatarBytes
 )
 
 // 可见性/承载状态（与 domain 常量保持一致，避免调用方各写字符串）。
@@ -263,11 +263,13 @@ func NormalizeVisibility(raw string) (string, error) {
 }
 
 // NormalizeAvatar 校验头像字段（R1 只做长度兜底；格式细节归 06 分册）。
+// 实现已抽到 domain.NormalizeAvatar 供账号资料与 agent 共享，行为/错误不变。
 func NormalizeAvatar(raw string) (string, error) {
-	if len(raw) > MaxAvatarBytes {
-		return "", domain.ErrInvalidAvatar()
+	value, err := domain.NormalizeAvatar(raw)
+	if err != nil {
+		return "", err
 	}
-	return raw, nil
+	return value, nil
 }
 
 // capabilitiesOf 把落库 JSON 转成 DTO 字段；空值归一为 `{}`。

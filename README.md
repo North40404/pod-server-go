@@ -1,13 +1,14 @@
 # pod-server-go
 
-Pod App 的 Go 服务端：单个 Go 二进制 + 内嵌 SQLite（WAL），无需外部数据库、Redis 或消息队列。它为 Windows 与 Android 客户端以及本地 harness 提供账号与设备信任、会话消息、同步、SSE 实时事件、附件和网盘 API。
+Pod App 的 Go 服务端：单个 Go 二进制 + 内嵌 SQLite（WAL），无需外部数据库、Redis 或消息队列。它为 Windows、Android 客户端及本地 harness 提供账号与设备信任、会话与群聊、消息与同步、SSE 实时事件、附件与网盘 API。
 
 | 项目 | 值 |
 | --- | --- |
-| 当前版本 | 1.0.0 |
+| 源码快照 | 2026-12-23 |
 | 协议 | v4（`GET /info` 返回 `protocol: 4`） |
-| 数据库 schema | v6（启动时由内置迁移管理） |
-| 运行时 | Go 1.27；纯 Go SQLite 驱动，`CGO_ENABLED=0` 可构建 |
+| 数据库 schema | v9（启动时由内置迁移管理） |
+| 运行时 | Go 1.27.5；modernc SQLite（纯 Go，`CGO_ENABLED=0` 可构建） |
+| 构建版本 | 由构建时的 `-ldflags` 注入，经 `GET /info` 的 `version` 返回；发布版本以发布清单为准 |
 
 ## 三个仓库的关系
 
@@ -21,19 +22,21 @@ Pod App 的 Go 服务端：单个 Go 二进制 + 内嵌 SQLite（WAL），无需
 
 ## 主要能力
 
-- **账号与设备**：账号注册/找回、设备挑战签名登录与密码登录、设备请求审批、设备改名/吊销/清理、app 与 harness 角色。
-- **会话与消息**：会话创建与列表、消息分页/发送、幂等、已读游标、typing、未读精确统计。
-- **同步与实时**：`GET /sync` 结构文档（`rev` / `unchanged`）、`GET /stream` SSE 订阅与 `since` 补发、断线重连与背压保护。
-- **附件与网盘**：认证下载、配额、临时附件 TTL、文件夹/文件与导入等 API。
-- **接入与运维**：harness 注册/心跳、agent attach/detach、健康检查、就绪探测与 Prometheus 指标。
+- **账号、设备与资料**：注册/找回、设备挑战签名与密码登录、设备请求审批、设备改名/吊销/清理、app / harness 角色；资料昵称与 data URL 头像更新。
+- **会话与消息**：会话创建与列表、消息分页（`latest` / `beforeSeq` / `afterSeq`）、发送幂等、引用与 mentions、已读游标、typing、未读精确统计。
+- **群聊一期**：建群、改名、两项群设置、添加/移除群 agent、解散群；owner 权限、成员上限与 `rev` 变更均走既有会话/同步通道。
+- **同步与实时**：`GET /sync` 结构文档（`rev` / `unchanged` / `truncated`）、`GET /stream` SSE 订阅与 `since` 补发；warm start / backfill 使用既有会话与消息分页接口。
+- **附件与网盘**：流式聊天附件上传、可选 `X-Upload-Id` 幂等、账号配额、每账号上传限流、附件清理预览/清理、账号网盘 API。
+- **消息保留**：默认按每会话条数/消息天数清理最旧连续前缀（`cleanup` 模式，可显式 `full` 关闭），通过 `retainedFromSeq` 暴露保留水位。
+- **接入与运维**：harness 注册/心跳、agent attach/detach、健康/就绪探测、Prometheus 指标（含 retention 与 SQLite 指标）。
 
 ## 文档索引
 
 - [docs/README.md](docs/README.md) — 文档总索引与阅读顺序
-- [docs/architecture.md](docs/architecture.md) — 架构、分层、数据流、一致性与迁移
-- [docs/api-and-protocol.md](docs/api-and-protocol.md) — 协议 v4 与接口概览
-- [docs/build-and-test.md](docs/build-and-test.md) — 构建、运行与测试
-- [docs/deployment.md](docs/deployment.md) — 部署、反向代理、备份与升级
+- [docs/architecture.md](docs/architecture.md) — 架构、分层、数据流、schema v9 与一致性
+- [docs/api-and-protocol.md](docs/api-and-protocol.md) — 协议 v4 与接口概览（群聊、附件幂等/清理、retention、资料）
+- [docs/build-and-test.md](docs/build-and-test.md) — 构建、运行、测试与契约 fixtures 现状
+- [docs/deployment.md](docs/deployment.md) — 配置、反向代理、备份、升级、retention 与上传限制
 - [docs/security-boundaries.md](docs/security-boundaries.md) — 安全边界与运维责任
 
 ## 快速开始
@@ -41,15 +44,17 @@ Pod App 的 Go 服务端：单个 Go 二进制 + 内嵌 SQLite（WAL），无需
 ```powershell
 go mod download
 go build ./...
+go vet ./...
 go test ./... -count=1
 go run ./cmd/pod-server -data-dir ./data
 ```
 
-Windows 开发环境也可使用 `build.ps1`（默认构建、`-Target cross`、`test`、`vet`、`deps`）。完整说明见 [docs/build-and-test.md](docs/build-and-test.md)。
+Windows 开发环境也可使用 `build.ps1`（构建、交叉编译、测试、vet、依赖下载）；完整命令、缓存与测试口径见 [docs/build-and-test.md](docs/build-and-test.md)。
 
 ## 定位与边界（摘要）
 
-- 1.0 是**单机服务端**：一个进程配一个本地数据目录；SQLite 与附件文件都在本机，不提供多节点横向扩展或共享存储。
-- 服务端提供 HTTP JSON API，不自带公网 TLS 终止；生产环境应置于 TLS 反向代理之后，并只让代理访问服务端口。
-- 鉴权使用 Bearer token；设备管理、agent 管理与 harness 管理按 app / harness 角色门禁，数据访问受账号与成员关系约束。
-- 详细安全边界、部署前置与备份要求见 [docs/security-boundaries.md](docs/security-boundaries.md) 和 [docs/deployment.md](docs/deployment.md)。
+- 当前是**单机服务端**：一个进程配一个本地数据目录；SQLite、附件与网盘文件都在本机，不提供多节点横向扩展或共享存储。
+- 服务端提供 HTTP JSON API，不自带公网 TLS 终止；生产环境应置于 TLS 反向代理之后，并只允许代理访问服务端口。
+- 鉴权使用 Bearer token；设备管理、群管理、agent 与 harness 管理按 app / harness 角色门禁，数据访问受账号与成员关系约束。
+- 消息保留清理默认开启（`retention.mode=cleanup`）；上线前务必阅读 [docs/deployment.md](docs/deployment.md) 的 retention 与备份说明，并先用 `GET /attachments/cleanup-preview` 了解附件清理影响。
+- 详细安全边界、部署前置与备份要求见 [docs/security-boundaries.md](docs/security-boundaries.md) 与 [docs/deployment.md](docs/deployment.md)。

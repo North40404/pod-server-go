@@ -24,6 +24,10 @@ const (
 	CodeInvalidPassword = "invalid_password"
 	// CodeInvalidNickname 表示昵称不满足 1–32 个字符。
 	CodeInvalidNickname = "invalid_nickname"
+	// CodeInvalidAvatar 表示头像字段超过 MaxAvatarBytes（只做长度兜底）。
+	CodeInvalidAvatar = "invalid_avatar"
+	// CodeInvalidRequest 表示请求缺少必填参数/至少一个待更新字段。
+	CodeInvalidRequest = "invalid_request"
 	// CodeInvalidPubkey 表示公钥不是 base64url(无填充) 的 32 字节 Ed25519 公钥（草案 §2.1）。
 	CodeInvalidPubkey = "invalid_pubkey"
 	// CodeInvalidSignature 表示签名结构非法（缺字段 / 非 base64url / 非 64 字节），先于 nonce 判定（草案 §2.3）。
@@ -91,6 +95,8 @@ const (
 	messageInvalidJSON              = "请求格式不正确"
 	messageInvalidPassword          = "密码需为 8–128 个字符，不能包含空字符，且首尾不能为空白"
 	messageInvalidNickname          = "昵称需为 1–32 个字符"
+	messageInvalidAvatar            = "头像格式不正确"
+	messageInvalidRequest           = "至少需要提供 nickname 或 avatar"
 	messageInvalidPubkey            = "设备公钥格式不正确"
 	messageInvalidSignature         = "签名格式不正确"
 	messageInvalidProof             = "持有证明无效或已过期"

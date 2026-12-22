@@ -74,7 +74,8 @@ type SyncConversation struct {
 	UpdatedAt      int64                       `json:"updatedAt"`
 	LastSeq        int64                       `json:"lastSeq"`
 	Members        []domain.ConversationMember `json:"members"`
-	// Settings/rulesVersion 仅在群会话出现（R1/P1 无群，保留字段形状）。
+	// Settings 在群会话出现（group-chat-contract v1：members/settings 是唯一结构事实源）。
+	// rulesVersion 一期不使用（缺省/无意义），保留字段形状但恒 nil。
 	Settings     *domain.GroupSettings `json:"settings,omitempty"`
 	RulesVersion *int64                `json:"rulesVersion,omitempty"`
 }
@@ -211,6 +212,7 @@ func (s *Service) Sync(ctx context.Context, principal Principal, sinceRev int64)
 				UpdatedAt:      conversation.UpdatedAt,
 				LastSeq:        conversation.LastSeq,
 				Members:        members,
+				Settings:       conversation.Settings,
 			})
 		}
 		for _, cursor := range cursors {

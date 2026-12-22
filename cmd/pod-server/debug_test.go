@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"pod-server-go/internal/store"
 )
 
 // testLogger 返回丢弃日志（测试不打印调试告警）。
@@ -77,5 +79,49 @@ func TestDebugMuxPprofAndGoroutines(t *testing.T) {
 	if goroutineRecorder.Code != http.StatusOK || goroutineRecorder.Body.Len() == 0 {
 		t.Fatalf("/debug/goroutines 应返回堆栈文本（code=%d len=%d）",
 			goroutineRecorder.Code, goroutineRecorder.Body.Len())
+	}
+}
+
+// TestDebugStoreOptionsPoolOverride 确认连接池诊断 env 的默认/合法/非法行为。
+// 未设置时返回零值 store.Options（继续沿用生产默认 8/8）；只有显式 debug env 才覆盖。
+func TestDebugStoreOptionsPoolOverride(t *testing.T) {
+	t.Setenv(debugDBMaxOpenEnv, "")
+	if got := debugStoreOptions(testLogger()); got.MaxOpenConns != 0 || got.MaxIdleConns != 0 {
+		t.Fatalf("未设置 env 必须返回零值选项：%+v", got)
+	}
+	t.Setenv(debugDBMaxOpenEnv, " 16 ")
+	if got := debugStoreOptions(testLogger()); got.MaxOpenConns != 16 || got.MaxIdleConns != 16 {
+		t.Fatalf("合法 env 应同时设置 open/idle：%+v", got)
+	}
+	t.Setenv(debugDBMaxOpenEnv, "bogus")
+	if got := debugStoreOptions(testLogger()); got != (store.Options{}) {
+		t.Fatalf("非法 env 应回退零值选项：%+v", got)
+	}
+}
+
+// TestDebugMuxDBPoolEndpoint 确认 /debug/dbpool 返回 sql.DBStats 快照，且仅传入 db 时注册。
+func TestDebugMuxDBPoolEndpoint(t *testing.T) {
+	db, err := store.Open(t.TempDir(), store.Options{})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	mux := newDebugMux(nil, testLogger(), db)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/debug/dbpool", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/debug/dbpool 状态码=%d: %s", rec.Code, rec.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("/debug/dbpool JSON: %v", err)
+	}
+	if payload["maxOpenConnections"].(float64) != 8 {
+		t.Fatalf("未覆盖 env 时 maxOpenConnections 应=8: %v", payload)
+	}
+	for _, key := range []string{"openConnections", "inUse", "idle", "waitCount", "waitDurationMs"} {
+		if _, ok := payload[key]; !ok {
+			t.Fatalf("/debug/dbpool 缺少字段 %q: %v", key, payload)
+		}
 	}
 }

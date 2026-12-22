@@ -48,16 +48,21 @@ type serverMetrics struct {
 	hub             *sse.Hub
 	sqliteVersion   string
 	sqliteVersionOK bool
+	retention       *retentionStats
 }
 
 // newServerMetrics 构造指标提供者；sqliteVersion 为空表示启动期查询失败（按 unknown 输出）。
-func newServerMetrics(db *store.DB, hub *sse.Hub, sqliteVersion string, sqliteVersionOK bool) *serverMetrics {
-	return &serverMetrics{
+func newServerMetrics(db *store.DB, hub *sse.Hub, sqliteVersion string, sqliteVersionOK bool, retention ...*retentionStats) *serverMetrics {
+	metrics := &serverMetrics{
 		db:              db,
 		hub:             hub,
 		sqliteVersion:   sqliteVersion,
 		sqliteVersionOK: sqliteVersionOK,
 	}
+	if len(retention) > 0 {
+		metrics.retention = retention[0]
+	}
+	return metrics
 }
 
 // MetricsText 实现 api.MetricsProvider：返回一次完整的 Prometheus 文本 exposition。
@@ -119,6 +124,24 @@ func (m *serverMetrics) MetricsText(_ context.Context) (string, error) {
 	writeMetric(&builder, "sse_closed_frames_total", "已排队 closed 帧数", "counter", hubStats.ClosedFrames)
 	writeMetric(&builder, "sse_replay_truncated_total", "补发/队列护栏触发截断次数", "counter",
 		hubStats.ReplayTruncated)
+
+	// ④ retention 指标：只在 main 注入了 stats 时输出（旧 4 参数 newServerMetrics 测试调用不受影响）。
+	if m.retention != nil {
+		mode := m.retention.mode
+		if mode == "" {
+			mode = "unknown"
+		}
+		writeLabeledMetric(&builder, "retention_mode", "当前服务端消息保留清理模式（cleanup 或 full）", "gauge",
+			fmt.Sprintf("mode=%q", mode), 1)
+		writeMetric(&builder, "retention_sweeps_total", "已尝试的消息保留清理 sweep 数", "counter", m.retention.sweeps.Load())
+		writeMetric(&builder, "retention_sweep_errors_total", "消息保留清理会话/查询错误累计", "counter", m.retention.sweepErrors.Load())
+		writeMetric(&builder, "retention_messages_deleted_total", "保留清理累计删除的消息行数", "counter", m.retention.messagesDeleted.Load())
+		writeMetric(&builder, "retention_reply_refs_cleared_total", "保留清理置空 replyTo 的存活回复行数", "counter", m.retention.replyRefsCleared.Load())
+		writeMetric(&builder, "retention_chat_files_marked_deleted_total", "保留清理因失去最后 chat 引用而标记删除的 files 行数", "counter", m.retention.chatFilesMarkedDeleted.Load())
+		writeMetric(&builder, "retention_last_success_timestamp_seconds", "最近一次无错误 retention sweep 的 Unix 秒时间（0=尚未成功）", "gauge", m.retention.lastSuccessUnix.Load())
+		writeMetric(&builder, "retention_last_duration_ms", "最近一次 retention sweep 的耗时毫秒", "gauge", m.retention.lastDurationMS.Load())
+		writeMetric(&builder, "retention_eligible_messages", "最近一次 sweep 发现的符合清理阈值消息数（本轮删除数）", "gauge", m.retention.eligibleMessages.Load())
+	}
 
 	return builder.String(), nil
 }

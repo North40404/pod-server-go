@@ -125,7 +125,7 @@ func buildStatusByCode() map[string]int {
 			"dm_not_allowed",
 			"not_member", "conversation_read_only",
 			"agent_visibility_denied", "agent_grant_denied",
-			"not_group_owner", "not_group_admin", "cannot_remove_owner",
+			"not_group_owner", "not_group_admin", "cannot_remove_owner", "agent_invite_disabled",
 			"invite_not_allowed", "join_policy_closed",
 			"forbidden_visibility", "forbidden_owner",
 		},

@@ -19,11 +19,16 @@ func TestConversationActivityIndexMigrationFromV4(t *testing.T) {
 		t.Fatalf("新库应有 schema_migrations(version=5) 一行，实际 %d", got)
 	}
 
-	// 模拟旧 v4 库：没有 v5/v6 的索引与迁移记录，user_version=4。Setup 应依次补 0002、0003 升到当前版本。
+	// 模拟旧 v4 库：没有 v5/v6 的索引、v7 的列与迁移记录，user_version=4。Setup 应依次补 0002、0003、0004 升到当前版本。
 	for _, stmt := range []string{
 		"DROP INDEX " + indexName,
 		"DROP INDEX ux_harnesses_device_active",
-		"DELETE FROM schema_migrations WHERE version IN (5, 6)",
+		"ALTER TABLE conversations DROP COLUMN messages_floor_seq",
+		"ALTER TABLE group_settings DROP COLUMN agent_invite_enabled",
+		"DROP INDEX ux_files_owner_upload_id",
+		"ALTER TABLE files DROP COLUMN upload_fingerprint",
+		"ALTER TABLE files DROP COLUMN upload_id",
+		"DELETE FROM schema_migrations WHERE version IN (5, 6, 7, 8, 9)",
 		"PRAGMA user_version = 4",
 	} {
 		if _, err := db.sql.ExecContext(ctx, stmt); err != nil {

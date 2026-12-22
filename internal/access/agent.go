@@ -180,6 +180,8 @@ func (s *Service) PatchAgent(ctx context.Context, principal Principal, agentID s
 
 // DeleteAgent 实现 DELETE /agents/{id}（仅 owner；只软删 agent，M4 契约 §3.2 / 05 §3.4 修订）：
 //   - 只把 agents.deleted_at/updated_at 置位（agentId 不复用），保留历史消息与 sender 快照；
+//   - 同一事务把它在所有活跃 group 的成员行置 left_at=now（自动退群；不删历史消息、不动 DM 成员行）；
+//     本次唯一 global rev bump 即覆盖全部受影响群（无 per-group rev），/sync diff 带出 members 变化；
 //   - **不** detach、不改 agent_attachments（旧登记保留），**不**通知 harness（无 agents_changed/state
 //     到 harness 订阅集），不动 harness 连接、设备/凭证/桥接；同一 harness 承载的其它 agent 照常；
 //   - 仅 bump 账号 rev 并只向 app 连接推 state，让其他 app 设备刷新 agent 列表（harness 不收到
@@ -200,9 +202,15 @@ func (s *Service) DeleteAgent(ctx context.Context, principal Principal, agentID 
 
 	now := s.nowMillis()
 	var rev int64
+	var leftGroupIDs []string
 	txErr := s.db.WithinTx(ctx, func(tx *store.Tx) error {
 		if err := store.SoftDeleteAgent(ctx, tx, agent.ID, now); err != nil {
 			return err
+		}
+		var leaveErr error
+		leftGroupIDs, leaveErr = store.LeaveAgentActiveGroups(ctx, tx, agent.ID, now)
+		if leaveErr != nil {
+			return leaveErr
 		}
 		rev, err = store.BumpRev(ctx, tx, now)
 		return err
@@ -212,7 +220,7 @@ func (s *Service) DeleteAgent(ctx context.Context, principal Principal, agentID 
 	}
 	s.runtime.AppStateChanged([]string{agent.OwnerAccountID}, rev)
 	s.log.Info("access.agent.delete", "account_id", agent.OwnerAccountID, "agent_id", agent.ID,
-		"attachment_kept", true)
+		"attachment_kept", true, "left_group_count", len(leftGroupIDs), "left_groups", leftGroupIDs)
 	return agent.ID, now, nil
 }
 

@@ -64,7 +64,10 @@ const (
 	// v4 = 登录系统 v0.4 新基线（恢复公钥/fingerprint/device_roles/device_requests；删 pairing_codes）。
 	// v5 = 仅新增 SERVER-04 的 idx_conversations_updated 表达式索引（无表/字段/协议变化）。
 	// v6 = SERVER-07：新增 ux_harnesses_device_active 部分唯一索引（未吊销 harness 每设备一条）。
-	SchemaVersion = 6
+	// v7 = 消息保留清理：conversations.messages_floor_seq（最旧已清理前缀上界，默认 0）。
+	// v8 = 群聊一期：group_settings.agent_invite_enabled；max_members 改为 account+agent 总数口径。
+	// v9 = 附件上传幂等：files.upload_id / upload_fingerprint + (owner_account_id, upload_id) 唯一索引。
+	SchemaVersion = 9
 
 	// dbFileName 是 dataDir 下的主库文件名（S2 §1/§9：单库单文件 pod-server.sqlite）。
 	dbFileName = "pod-server.sqlite"
@@ -211,6 +214,9 @@ func (db *DB) Path() string { return db.path }
 
 // Ping 探活连接池（/healthz 可选使用，S1 §9）。
 func (db *DB) Ping(ctx context.Context) error { return db.sql.PingContext(ctx) }
+
+// PoolStats 返回 database/sql 连接池只读统计快照（本地排障 /debug/dbpool 用；不改变池行为）。
+func (db *DB) PoolStats() sql.DBStats { return db.sql.Stats() }
 
 // SchemaVersion 读取权威版本号 PRAGMA user_version（S2 §8.1）。
 func (db *DB) SchemaVersion(ctx context.Context) (int, error) {

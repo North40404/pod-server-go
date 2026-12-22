@@ -109,6 +109,78 @@ func (f *fakeRepo) LoadAttachment(_ context.Context, fileID string) (*Attachment
 	return f.get(fileID), nil
 }
 
+// LookupUpload 实现 Repository。
+func (f *fakeRepo) LookupUpload(_ context.Context, ownerAccountID, uploadID string) (*Attachment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, row := range f.rows {
+		if row.OwnerAccountID == ownerAccountID && uploadID != "" && row.UploadID == uploadID {
+			copied := *row
+			return &copied, nil
+		}
+	}
+	return nil, nil
+}
+
+// CleanupStats 实现 Repository。
+func (f *fakeRepo) CleanupStats(_ context.Context, accountID string, cutoffAt int64) (CleanupStats, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var stats CleanupStats
+	for _, row := range f.rows {
+		if row.OwnerAccountID != accountID || row.DeletedAt != nil {
+			continue
+		}
+		stats.UsageUsedBytes += row.Size
+		stats.UsageFileCount++
+		if row.Status != StatusAttached {
+			continue
+		}
+		if row.CreatedAt < cutoffAt {
+			stats.OlderFileCount++
+			stats.OlderBytes += row.Size
+		} else {
+			stats.WithinFileCount++
+			stats.WithinBytes += row.Size
+		}
+	}
+	return stats, nil
+}
+
+// ListCleanupCandidates 实现 Tx。
+func (f *fakeRepo) ListCleanupCandidates(_ context.Context, ownerAccountID, scope string, cutoffAt int64) ([]*Attachment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]*Attachment, 0, 8)
+	for _, row := range f.rows {
+		if row.OwnerAccountID != ownerAccountID || row.DeletedAt != nil || row.Status != StatusAttached {
+			continue
+		}
+		switch scope {
+		case CleanupScopeOlderThan7d:
+			if row.CreatedAt >= cutoffAt {
+				continue
+			}
+		case CleanupScopeWithin7d:
+			if row.CreatedAt < cutoffAt {
+				continue
+			}
+		case CleanupScopeAll:
+		default:
+			return nil, fmt.Errorf("files: 未知清理 scope %q", scope)
+		}
+		copied := *row
+		out = append(out, &copied)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt < out[j].CreatedAt
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
 // Usage 实现 Repository。
 func (f *fakeRepo) Usage(_ context.Context, accountID string) (Usage, error) {
 	f.mu.Lock()

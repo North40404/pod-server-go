@@ -23,6 +23,10 @@ func main() {
 		os.Exit(seedCmd(os.Args[2:]))
 	case "run":
 		os.Exit(runCmd(os.Args[2:]))
+	case "unread-seed":
+		os.Exit(unreadSeedCmd(os.Args[2:]))
+	case "unread-run":
+		os.Exit(unreadRunCmd(os.Args[2:]))
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -34,12 +38,17 @@ func main() {
 
 // usage 打印子命令用法。
 func usage() {
-	fmt.Fprint(os.Stderr, `用法: loadtest <seed|run> [flags]
+	fmt.Fprint(os.Stderr, `用法: loadtest <seed|run|unread-seed|unread-run> [flags]
 
   seed  在临时 dataDir 造 N 个账号/设备/token/agent/dm_agent 会话，写 seed.json
         必填: -data-dir  -accounts  -out
   run   对运行中的 pod-server 做 N 连接 SSE + 定速消息压测，写结果 JSON
         必填: -seed  -base-url  -out；可选: -connections -duration -rate -warmup -connect-concurrency
+
+  unread-seed  造 A 账号×D 设备×C 会话×M 消息的隔离未读数据集，写 seed JSON
+                -data-dir -out -accounts -devices-per-account -conversations-per-account -messages-per-conversation -state all-read|many-unread
+  unread-run   用 seed clients 并发压 GET /conversations?limit=L，写统计 JSON
+                -seed -base-url -concurrency -duration -warmup -limit -timeout -out
 
 示例:
   loadtest seed -data-dir tmp/lt/data -accounts 500 -out tmp/lt/seed.json

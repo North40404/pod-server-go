@@ -110,7 +110,7 @@ func (s *Server) cors(next http.Handler) http.Handler {
 			}
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers",
-				"Authorization, Content-Type, X-File-Name, X-Folder-Id, X-Device-Id, X-Device-Request-Token, X-Request-Id")
+				"Authorization, Content-Type, X-File-Name, X-Folder-Id, X-Upload-Id, X-Device-Id, X-Device-Request-Token, X-Request-Id")
 			w.Header().Set("Access-Control-Max-Age", "600")
 		}
 		// 预检请求在进入路由前直接结束；非预检 OPTIONS 仍走路由（当前统一 404）。

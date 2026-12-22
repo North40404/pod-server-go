@@ -120,7 +120,7 @@ func run() int {
 	startupCtx := context.Background()
 
 	// ① 持久层：打开 SQLite → 迁移（前向-only）→ PRAGMA optimize。
-	db, err := store.Open(cfg.DataDir, store.Options{})
+	db, err := store.Open(cfg.DataDir, debugStoreOptions(logger))
 	if err != nil {
 		logger.Error("打开数据库失败", "data_dir", cfg.DataDir, "err", err)
 		return exitError
@@ -154,7 +154,7 @@ func run() int {
 	hub := sse.New(hubConfig)
 	defer hub.CloseAll(sse.ClosedServerShutdown, sse.DefaultShutdownBudget)
 	// 默认关闭的调试入口：POD_DEBUG_PPROF=1 才在独立 loopback 端口注册 /debug/pprof/*。
-	stopDebugServer := startDebugServer(hub, logger)
+	stopDebugServer := startDebugServer(hub, logger, db)
 	defer stopDebugServer()
 
 	// ③ 认证域：store 适配器 + Argon2id + 首启一次性邀请码 + SSE 断连事件。
@@ -185,6 +185,9 @@ func run() int {
 		domain.WithConversationEvents(emitter))
 	messageService := domain.NewMessageService(domainRepo, domainRepo, domainRepo, domainRepo,
 		domain.WithMessageEvents(emitter))
+	groupService := domain.NewGroupService(domainRepo,
+		domain.WithGroupEvents(emitter),
+		domain.WithGroupHardMaxMembers(cfg.GroupMaxMembers))
 
 	// ⑤ 文件域：聊天附件 + 网盘（网盘 import 的源 = 聊天附件服务）。
 	filesService, err := files.NewService(files.Config{DataDir: cfg.DataDir,
@@ -221,13 +224,15 @@ func run() int {
 		return exitError
 	}
 
+	retentionMetrics := newRetentionStats(cfg.Retention.Mode)
+
 	// ⑦ HTTP 层：路由/中间件/信封 + 全部业务 handler（身份适配在 principal.go）。
 	handler, err := api.New(api.Options{
 		Config:    cfg,
 		Build:     buildinfo.Current(),
 		Logger:    logger,
 		Readiness: newReadiness(cfg, db, hub, sqliteVersion, sqliteVersionOK),
-		Metrics:   newServerMetrics(db, hub, sqliteVersion, sqliteVersionOK),
+		Metrics:   newServerMetrics(db, hub, sqliteVersion, sqliteVersionOK, retentionMetrics),
 		Deps: api.Deps{
 			Auth: api.AuthDeps{
 				Service: authService,
@@ -245,12 +250,18 @@ func run() int {
 				Messages:      messageService,
 				Principal:     newIdentityPrincipal(db, logger),
 			},
+			Groups: api.GroupDeps{
+				Service:   groupService,
+				Principal: newIdentityPrincipal(db, logger),
+			},
 			Files: api.FilesDeps{
-				Files:     filesService,
-				Drive:     driveService,
-				Config:    cfg,
-				Logger:    logger,
-				Principal: newFilesPrincipal(db, logger),
+				Files:  filesService,
+				Drive:  driveService,
+				Config: cfg,
+				Logger: logger,
+				// 进程级共享上传限流器（30/min/账号 + 并发2）；attachments/drive 两个上传路由共用这一实例。
+				UploadLimiter: api.NewUploadLimiter(),
+				Principal:     newFilesPrincipal(db, logger),
 			},
 			Stream: api.StreamDeps{
 				Hub:       hub,
@@ -275,6 +286,19 @@ func run() int {
 	defer stopGC()
 	go runFilesSweepLoop(gcCtx, filesService, logger)
 
+	var retWorker *retentionWorker
+	if cfg.Retention.Mode == config.RetentionModeCleanup {
+		retWorker = newRetentionWorker(domainRepo, filesService, cfg.Retention, logger, retentionMetrics)
+		logger.Info("消息保留清理已启用",
+			"mode", cfg.Retention.Mode,
+			"max_messages_per_conversation", cfg.Retention.MaxMessagesPerConversation,
+			"max_age_days", cfg.Retention.MaxAgeDays,
+			"sweep_interval_minutes", cfg.Retention.SweepIntervalMinutes,
+			"batch_size", cfg.Retention.BatchSize)
+	} else {
+		logger.Info("消息保留清理已关闭", "mode", cfg.Retention.Mode)
+	}
+
 	httpServer := &http.Server{
 		Addr:              cfg.Server.Listen,
 		Handler:           handler.Handler(),
@@ -296,6 +320,9 @@ func run() int {
 		"protocol", api.ProtocolVersion,
 		"registration_mode", cfg.Registration.Mode,
 	)
+	if retWorker != nil {
+		go runRetentionLoop(gcCtx, retWorker, time.Duration(cfg.Retention.SweepIntervalMinutes)*time.Minute, logger)
+	}
 
 	select {
 	case <-shutdownSignal.Done():

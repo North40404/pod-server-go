@@ -56,6 +56,10 @@ type Attachment struct {
 	ExpiresAt *int64
 	// DeletedAt 是 GC 标记删除时刻（nil = 存活）。
 	DeletedAt *int64
+	// UploadID / UploadFingerprint 是上传幂等内部列（不是协议字段；无 X-Upload-Id 时为空）。
+	// 只由 store 读写，用于 (owner_account_id, upload_id) 唯一查找与载荷冲突判定。
+	UploadID          string
+	UploadFingerprint string
 }
 
 // Usage 是协议 Usage：账号附件字节用量与文件数。
@@ -105,6 +109,8 @@ type UploadInput struct {
 	ContentLength int64
 	// Body 是裸字节流（非 multipart）；本包按 ContentLength 精确读取。
 	Body io.Reader
+	// UploadID 是可选 X-Upload-Id（1–64 [A-Za-z0-9_-]）；为空表示旧客户端无幂等键。
+	UploadID string
 }
 
 // Download 是一次已授权的附件下载：字节路径与对外元信息。

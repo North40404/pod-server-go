@@ -354,10 +354,10 @@ func (r *Repo) ListMessages(ctx context.Context, conversationID string, beforeSe
 	if limit <= 0 {
 		limit = domain.DefaultPageLimit
 	}
-	var lastSeq int64
+	var lastSeq, floorSeq int64
 	err := r.db.queryRowContext(ctx,
-		`SELECT last_seq FROM conversations WHERE id = ? AND deleted_at IS NULL`,
-		conversationID).Scan(&lastSeq)
+		`SELECT last_seq, messages_floor_seq FROM conversations WHERE id = ? AND deleted_at IS NULL`,
+		conversationID).Scan(&lastSeq, &floorSeq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.MessagePage{}, notFound(fmt.Errorf("store: 会话 %q 不存在", conversationID))
 	}
@@ -398,29 +398,30 @@ func (r *Repo) ListMessages(ctx context.Context, conversationID string, beforeSe
 		return domain.MessagePage{}, fmt.Errorf("store: 遍历会话 %q 消息: %w", conversationID, err)
 	}
 
+	if len(messages) > limit {
+		messages = messages[:limit]
+	}
+	if descending {
+		reverseMessages(messages)
+	}
+
+	// hasMore = 本请求方向仍有现存消息（N2 #4）。旧方向以 retainedFromSeq 为下界：
+	// 到 floor 必须 false，不能再用 headSeq>1；更新方向仍以 lastSeq 为高水位。
 	var hasMore bool
-	if afterSeq != nil {
-		if len(messages) > limit {
-			messages = messages[:limit]
-		}
-		if len(messages) > 0 {
+	if len(messages) > 0 {
+		if afterSeq != nil {
 			hasMore = lastSeq > messages[len(messages)-1].Seq
-		}
-	} else {
-		hasMore = len(messages) > limit
-		if hasMore {
-			messages = messages[:limit]
-		}
-		if descending {
-			reverseMessages(messages)
+		} else {
+			hasMore = messages[0].Seq > floorSeq+1
 		}
 	}
 
 	page := domain.MessagePage{
-		ConversationID: conversationID,
-		Messages:       messages,
-		HasMore:        hasMore,
-		LastSeq:        lastSeq,
+		ConversationID:  conversationID,
+		Messages:        messages,
+		HasMore:         hasMore,
+		LastSeq:         lastSeq,
+		RetainedFromSeq: floorSeq + 1,
 	}
 	if len(messages) > 0 {
 		head := messages[0].Seq

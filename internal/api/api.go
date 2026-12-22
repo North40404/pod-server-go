@@ -69,6 +69,7 @@ type Server struct {
 	// 各业务域 handler（nil 表示该域未装配，路由不注册）。
 	auth   *AuthHandlers
 	conv   *ConvHandlers
+	groups *GroupHandlers
 	files  *FilesHandlers
 	stream *StreamHandler
 	access *AccessHandlers
@@ -140,6 +141,13 @@ func (s *Server) buildHandlers(deps Deps) error {
 			deps.Conv.Principal = defaultIdentityPrincipal
 		}
 		s.conv = NewConvHandlers(s, deps.Conv)
+	}
+
+	if deps.Groups.Service != nil {
+		if deps.Groups.Principal == nil {
+			deps.Groups.Principal = defaultIdentityPrincipal
+		}
+		s.groups = NewGroupHandlers(s, deps.Groups)
 	}
 
 	if deps.Files.Files != nil || deps.Files.Drive != nil {

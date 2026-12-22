@@ -21,11 +21,13 @@ import (
 	"net/http/pprof"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
 	"pod-server-go/internal/buildinfo"
 	"pod-server-go/internal/sse"
+	"pod-server-go/internal/store"
 )
 
 // debugDefaultAddr 是调试端口的默认监听地址（只绑 loopback）。
@@ -45,8 +47,16 @@ func debugEnvEnabled(name string) bool {
 func sseDebugEnabled() bool { return debugEnvEnabled("POD_DEBUG_SSE") }
 
 // newDebugMux 构造调试端点的路由（不监听；便于单测直接 httptest）。
-func newDebugMux(hub *sse.Hub, logger *slog.Logger) *http.ServeMux {
+// dbs 可选：传入时额外挂 /debug/dbpool（sql.DBStats 只读快照，仅随调试监听启用）。
+func newDebugMux(hub *sse.Hub, logger *slog.Logger, dbs ...*store.DB) *http.ServeMux {
 	mux := http.NewServeMux()
+	if len(dbs) > 0 && dbs[0] != nil {
+		db := dbs[0]
+		mux.HandleFunc("/debug/dbpool", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_ = json.NewEncoder(w).Encode(newDebugDBPoolSnapshot(db))
+		})
+	}
 	// 标准库 pprof：Profile 支持 ?seconds=，Index 支持 ?debug=1|2（2 = goroutine 全量堆栈）。
 	mux.HandleFunc("/debug/pprof/", pprof.Index)
 	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
@@ -111,7 +121,7 @@ func runtimeSnapshot() map[string]any {
 
 // startDebugServer 在 POD_DEBUG_PPROF=1 时启动独立调试监听；返回幂等关闭函数。
 // 默认（未设置环境变量）直接返回空操作，进程不新增监听、不改变任何生产行为。
-func startDebugServer(hub *sse.Hub, logger *slog.Logger) func() {
+func startDebugServer(hub *sse.Hub, logger *slog.Logger, dbs ...*store.DB) func() {
 	noop := func() {}
 	if !debugEnvEnabled("POD_DEBUG_PPROF") {
 		return noop
@@ -132,7 +142,7 @@ func startDebugServer(hub *sse.Hub, logger *slog.Logger) func() {
 		return noop
 	}
 	server := &http.Server{
-		Handler:           newDebugMux(hub, logger),
+		Handler:           newDebugMux(hub, logger, dbs...),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {
@@ -148,5 +158,52 @@ func startDebugServer(hub *sse.Hub, logger *slog.Logger) func() {
 		if closeErr := server.Shutdown(shutdownCtx); closeErr != nil {
 			logger.Debug("关闭调试 pprof 监听失败", "err", closeErr)
 		}
+	}
+}
+
+// debugDBMaxOpenEnv 是仅本地排障用的连接池上限开关（未设置为零值 → store 默认 8/8）。
+// 它同时设置 MaxOpenConns 与 MaxIdleConns；不属于对外配置，不改变默认生产行为。
+const debugDBMaxOpenEnv = "POD_DEBUG_DB_MAX_OPEN_CONNS"
+
+// debugStoreOptions 读取本地排障开关 POD_DEBUG_DB_MAX_OPEN_CONNS；未设置/非法 → store.Options{}（默认 8/8）。
+func debugStoreOptions(logger *slog.Logger) store.Options {
+	raw := strings.TrimSpace(os.Getenv(debugDBMaxOpenEnv))
+	if raw == "" {
+		return store.Options{}
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		logger.Warn("调试连接池上限值非法，已忽略", "env", debugDBMaxOpenEnv, "value", raw)
+		return store.Options{}
+	}
+	logger.Warn("调试连接池上限已启用（仅排障；默认仍为 8/8）", "max_open_conns", n, "max_idle_conns", n)
+	return store.Options{MaxOpenConns: n, MaxIdleConns: n}
+}
+
+// debugDBPoolSnapshot 是 /debug/dbpool 的 JSON 形状（sql.DBStats 的只读快照 + ms 便于人读）。
+type debugDBPoolSnapshot struct {
+	MaxOpenConnections int     `json:"maxOpenConnections"`
+	OpenConnections    int     `json:"openConnections"`
+	InUse              int     `json:"inUse"`
+	Idle               int     `json:"idle"`
+	WaitCount          int64   `json:"waitCount"`
+	WaitDurationMs     float64 `json:"waitDurationMs"`
+	MaxIdleClosed      int64   `json:"maxIdleClosed"`
+	MaxIdleTimeClosed  int64   `json:"maxIdleTimeClosed"`
+	MaxLifetimeClosed  int64   `json:"maxLifetimeClosed"`
+}
+
+func newDebugDBPoolSnapshot(db *store.DB) debugDBPoolSnapshot {
+	stats := db.PoolStats()
+	return debugDBPoolSnapshot{
+		MaxOpenConnections: stats.MaxOpenConnections,
+		OpenConnections:    stats.OpenConnections,
+		InUse:              stats.InUse,
+		Idle:               stats.Idle,
+		WaitCount:          stats.WaitCount,
+		WaitDurationMs:     float64(stats.WaitDuration) / float64(time.Millisecond),
+		MaxIdleClosed:      stats.MaxIdleClosed,
+		MaxIdleTimeClosed:  stats.MaxIdleTimeClosed,
+		MaxLifetimeClosed:  stats.MaxLifetimeClosed,
 	}
 }

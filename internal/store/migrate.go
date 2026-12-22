@@ -29,7 +29,8 @@ type initMigrationSpec struct {
 }
 
 // initMigration 是新基线：执行后 user_version = 4（见 SQL 文件末条 PRAGMA）。
-// SchemaVersion 目前为 5：0002 只追加 SERVER-04 的会话排序表达式索引。
+// SchemaVersion 目前为 9：0002 会话排序索引；0003 harness active 唯一索引；0004 消息保留清理水位；
+// 0005 群聊一期；0006 附件上传幂等（files.upload_id / upload_fingerprint）。
 var initMigration = initMigrationSpec{
 	file:   "migrations/0001_init.sql",
 	target: 4,
@@ -40,6 +41,9 @@ var initMigration = initMigrationSpec{
 var incrementalMigrations = []initMigrationSpec{
 	{file: "migrations/0002_conversation_activity_index.sql", target: 5},
 	{file: "migrations/0003_harness_active_unique.sql", target: 6},
+	{file: "migrations/0004_message_retention_floor.sql", target: 7},
+	{file: "migrations/0005_group_chat.sql", target: 8},
+	{file: "migrations/0006_attachment_upload_idempotency.sql", target: 9},
 }
 
 // applyPendingMigrations 从 current（>= initMigration.target）向 SchemaVersion 逐版本迁移。

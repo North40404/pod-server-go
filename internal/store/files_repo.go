@@ -25,7 +25,7 @@ var (
 
 // filesColumns 是 files 表读取列（顺序与 scanFilesAttachment 一致）。
 const filesColumns = `id, owner_account_id, name, size, mime, duration_ms, storage_area,
-	created_at, expires_at, deleted_at`
+	created_at, expires_at, deleted_at, upload_id, upload_fingerprint`
 
 // FilesRepo 是聊天附件的 store 适配器，持有主库连接池（并发安全）。
 type FilesRepo struct {
@@ -43,9 +43,37 @@ func (r *FilesRepo) LoadAttachment(ctx context.Context, fileID string) (*files.A
 	return loadFilesAttachment(ctx, r.db, fileID)
 }
 
+// LookupUpload 按 (owner_account_id, upload_id) 查找附件行（含已删/过期/已绑定行）。
+func (r *FilesRepo) LookupUpload(ctx context.Context, ownerAccountID, uploadID string) (*files.Attachment, error) {
+	return lookupFilesUpload(ctx, r.db, ownerAccountID, uploadID)
+}
+
 // Usage 返回账号 pending+attached 的字节数与文件数（deleted_at IS NULL）。
 func (r *FilesRepo) Usage(ctx context.Context, accountID string) (files.Usage, error) {
 	return filesUsage(ctx, r.db, accountID)
+}
+
+// CleanupStats 用单语句快照返回 cleanup preview 的三桶计数/字节与全部存活 usage。
+// 三桶只算 eligible（owner + storage_area=permanent + deleted_at IS NULL）；usage 子查询包含 pending。
+func (r *FilesRepo) CleanupStats(ctx context.Context, accountID string, cutoffAt int64) (files.CleanupStats, error) {
+	var stats files.CleanupStats
+	err := r.db.queryRowContext(ctx, `
+SELECT
+  COALESCE(SUM(CASE WHEN created_at < ? THEN 1 ELSE 0 END), 0),
+  COALESCE(SUM(CASE WHEN created_at < ? THEN size ELSE 0 END), 0),
+  COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0),
+  COALESCE(SUM(CASE WHEN created_at >= ? THEN size ELSE 0 END), 0),
+  (SELECT COALESCE(SUM(size), 0) FROM files WHERE owner_account_id = ? AND deleted_at IS NULL),
+  (SELECT COUNT(*) FROM files WHERE owner_account_id = ? AND deleted_at IS NULL)
+FROM files
+WHERE owner_account_id = ? AND storage_area = 'permanent' AND deleted_at IS NULL`,
+		cutoffAt, cutoffAt, cutoffAt, cutoffAt, accountID, accountID, accountID).Scan(
+		&stats.OlderFileCount, &stats.OlderBytes, &stats.WithinFileCount, &stats.WithinBytes,
+		&stats.UsageUsedBytes, &stats.UsageFileCount)
+	if err != nil {
+		return files.CleanupStats{}, fmt.Errorf("store: 统计附件清理预览: %w", err)
+	}
+	return stats, nil
 }
 
 // ReferencedConversationMember 判断 accountID 是否是「引用该附件的某条消息所在会话」的当前成员。
@@ -112,9 +140,39 @@ func (t *filesTx) GetAttachment(ctx context.Context, fileID string) (*files.Atta
 	return loadFilesAttachment(ctx, t.tx, fileID)
 }
 
+// LookupUpload 在事务内按 (owner_account_id, upload_id) 查找附件行。
+func (t *filesTx) LookupUpload(ctx context.Context, ownerAccountID, uploadID string) (*files.Attachment, error) {
+	return lookupFilesUpload(ctx, t.tx, ownerAccountID, uploadID)
+}
+
 // AccountUsage 在事务内读取账号用量（配额复检）。
 func (t *filesTx) AccountUsage(ctx context.Context, accountID string) (files.Usage, error) {
 	return filesUsage(ctx, t.tx, accountID)
+}
+
+// ListCleanupCandidates 在 cleanup 事务内按当前 cutoffAt/scope 选出 eligible 行。
+// 只按 owner_account_id + storage_area=permanent + deleted_at IS NULL + created_at 筛选，不 JOIN 引用表。
+func (t *filesTx) ListCleanupCandidates(ctx context.Context, ownerAccountID, scope string, cutoffAt int64) ([]*files.Attachment, error) {
+	query := `SELECT ` + filesColumns + ` FROM files
+WHERE owner_account_id = ? AND storage_area = 'permanent' AND deleted_at IS NULL`
+	args := []any{ownerAccountID}
+	switch scope {
+	case files.CleanupScopeOlderThan7d:
+		query += ` AND created_at < ?`
+		args = append(args, cutoffAt)
+	case files.CleanupScopeWithin7d:
+		query += ` AND created_at >= ?`
+		args = append(args, cutoffAt)
+	case files.CleanupScopeAll:
+	default:
+		return nil, fmt.Errorf("store: 未知附件清理 scope %q", scope)
+	}
+	query += ` ORDER BY created_at ASC, id ASC`
+	rows, err := t.tx.queryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: 查询待清理附件: %w", err)
+	}
+	return scanFilesAttachmentRows(rows)
 }
 
 // InsertAttachment 插入 pending 附件行（storage_area='buffer'、ref_count=0）。
@@ -130,12 +188,17 @@ func (t *filesTx) InsertAttachment(ctx context.Context, attachment *files.Attach
 	if attachment.ExpiresAt != nil {
 		expiresAt = *attachment.ExpiresAt
 	}
+	var uploadID, uploadFingerprint any
+	if attachment.UploadID != "" {
+		uploadID = attachment.UploadID
+		uploadFingerprint = attachment.UploadFingerprint
+	}
 	if _, err := t.tx.execContext(ctx, `
 INSERT INTO files (id, owner_account_id, name, size, mime, duration_ms, storage_area,
-                   ref_count, created_at, expires_at)
-VALUES (?, ?, ?, ?, ?, ?, 'buffer', 0, ?, ?)`,
+                   ref_count, created_at, expires_at, upload_id, upload_fingerprint)
+VALUES (?, ?, ?, ?, ?, ?, 'buffer', 0, ?, ?, ?, ?)`,
 		attachment.ID, attachment.OwnerAccountID, attachment.Name, attachment.Size,
-		attachment.MIME, durationMS, attachment.CreatedAt, expiresAt); err != nil {
+		attachment.MIME, durationMS, attachment.CreatedAt, expiresAt, uploadID, uploadFingerprint); err != nil {
 		return fmt.Errorf("store: 写入附件 %q: %w", attachment.ID, err)
 	}
 	return nil
@@ -189,6 +252,22 @@ func loadFilesAttachment(ctx context.Context, q Querier, fileID string) (*files.
 	return &attachment, nil
 }
 
+// lookupFilesUpload 按 (owner_account_id, upload_id) 查找附件行；未命中返回 (nil, nil)。
+func lookupFilesUpload(ctx context.Context, q Querier, ownerAccountID, uploadID string) (*files.Attachment, error) {
+	if uploadID == "" {
+		return nil, nil
+	}
+	row := q.queryRowContext(ctx, `SELECT `+filesColumns+` FROM files WHERE owner_account_id = ? AND upload_id = ?`, ownerAccountID, uploadID)
+	attachment, err := scanFilesAttachment(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: 按 upload_id 查询附件: %w", err)
+	}
+	return &attachment, nil
+}
+
 // filesUsage 读取账号附件用量（deleted_at IS NULL）。
 func filesUsage(ctx context.Context, q Querier, accountID string) (files.Usage, error) {
 	var usage files.Usage
@@ -204,18 +283,22 @@ WHERE owner_account_id = ? AND deleted_at IS NULL`, accountID).Scan(&usage.UsedB
 // scanFilesAttachment 读取一行 files 表并映射为域视图（buffer → pending）。
 func scanFilesAttachment(scanner rowScanner) (files.Attachment, error) {
 	var (
-		attachment           files.Attachment
-		durationMS           sql.NullInt64
-		storageArea          string
-		expiresAt, deletedAt sql.NullInt64
+		attachment                  files.Attachment
+		durationMS                  sql.NullInt64
+		storageArea                 string
+		expiresAt, deletedAt        sql.NullInt64
+		uploadID, uploadFingerprint sql.NullString
 	)
 	if err := scanner.Scan(&attachment.ID, &attachment.OwnerAccountID, &attachment.Name, &attachment.Size,
-		&attachment.MIME, &durationMS, &storageArea, &attachment.CreatedAt, &expiresAt, &deletedAt); err != nil {
+		&attachment.MIME, &durationMS, &storageArea, &attachment.CreatedAt, &expiresAt, &deletedAt,
+		&uploadID, &uploadFingerprint); err != nil {
 		return files.Attachment{}, err
 	}
 	attachment.DurationMS = nullInt64Ptr(durationMS)
 	attachment.ExpiresAt = nullInt64Ptr(expiresAt)
 	attachment.DeletedAt = nullInt64Ptr(deletedAt)
+	attachment.UploadID = uploadID.String
+	attachment.UploadFingerprint = uploadFingerprint.String
 	if storageArea == "permanent" {
 		attachment.Status = files.StatusAttached
 	} else {

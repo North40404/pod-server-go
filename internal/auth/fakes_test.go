@@ -552,6 +552,17 @@ func (t *fakeTxRepository) DetachAgentsByDevice(context.Context, string, string,
 	return 0, nil
 }
 
+// UpdateAccountProfile 实现 TxRepository（内存替身）。
+func (t *fakeTxRepository) UpdateAccountProfile(_ context.Context, accountID, nickname, avatar string) error {
+	account, ok := t.repo.accounts[accountID]
+	if !ok || account.DeletedAt != nil {
+		return fmt.Errorf("fake: 活动账号不存在: %w", store.ErrNotFound)
+	}
+	account.Nickname = nickname
+	account.Avatar = avatar
+	return nil
+}
+
 // BumpRev 实现 TxRepository：自增内存 rev 并返回新值。
 func (t *fakeTxRepository) BumpRev(_ context.Context, _ int64) (int64, error) {
 	t.repo.mu.Lock()

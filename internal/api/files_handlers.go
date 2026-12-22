@@ -15,6 +15,8 @@
 //	mux.Handle("GET /attachments/usage", http.HandlerFunc(handlers.AttachmentUsage)) // 必须早于/更精确于 {id}
 //	mux.Handle("GET /attachments/{id}", http.HandlerFunc(handlers.AttachmentDownload))
 //	mux.Handle("DELETE /attachments/{id}", http.HandlerFunc(handlers.AttachmentDelete))
+//	mux.Handle("GET /attachments/cleanup-preview", handlers.AttachmentCleanupPreview) // app-only，HTTP 层另行套 appOnly
+//	mux.Handle("POST /attachments/cleanup", handlers.AttachmentCleanup)            // app-only
 //	mux.Handle("GET /drive", http.HandlerFunc(handlers.DriveList))
 //	mux.Handle("GET /drive/usage", http.HandlerFunc(handlers.DriveUsage))
 //	mux.Handle("POST /drive/folders", http.HandlerFunc(handlers.DriveCreateFolder))
@@ -63,9 +65,10 @@ import (
 // filesJSONBodyLimit 是文件域 JSON 请求体上限（草案 §1.3：JSON body 超限 413 payload_too_large）。
 const filesJSONBodyLimit int64 = 1 << 20
 
-// 文件域请求头名（CORS 白名单已在 middleware.go 声明 X-File-Name / X-Folder-Id）。
+// 文件域请求头名（CORS 白名单已在 middleware.go 声明 X-File-Name / X-Folder-Id / X-Upload-Id）。
 const (
 	filesHeaderFileName = "X-File-Name"
+	filesHeaderUploadID = "X-Upload-Id"
 	driveHeaderFolderID = "X-Folder-Id"
 )
 
@@ -93,17 +96,22 @@ type FilesDeps struct {
 	Logger *slog.Logger
 	// Now 是时钟注入点；nil 用 time.Now。
 	Now func() time.Time
+	// UploadLimiter 是 per-account 上传限流器（30/min + 并发2；attachments 与 drive 共享桶）。nil 时
+	// NewFilesHandlers 用 Now 创建默认限流器；多 handler 实例共用桶可注入同一指针。
+	UploadLimiter *UploadLimiter
 	// Principal 从请求解析鉴权主体（由 auth 中间件注入；nil 或返回 false 一律 401 invalid_token）。
 	Principal func(r *http.Request) (FilesPrincipal, bool)
 }
 
-// FilesHandlers 是文件域 handler 集合；并发安全（无可变状态，服务本身并发安全）。
+// FilesHandlers 是文件域 handler 集合；并发安全（writeJSON/writeError 无状态，服务与 uploadLimiter 并发安全）。
 type FilesHandlers struct {
 	deps       FilesDeps
 	log        *slog.Logger
 	now        func() time.Time
 	writeJSON  func(w http.ResponseWriter, r *http.Request, status int, payload any)
 	writeError func(w http.ResponseWriter, r *http.Request, err error)
+	// uploadLimiter 是本 handler 使用的上传限流器（NewFilesHandlers 必填；nil-safe 由 handler 防御）。
+	uploadLimiter *UploadLimiter
 }
 
 // NewFilesHandlers 构造文件域 handler；server 可为 nil（用内置的兜底 JSON 写出器，便于单测）。
@@ -122,6 +130,13 @@ func NewFilesHandlers(server *Server, deps FilesDeps) *FilesHandlers {
 		handlers.writeJSON = filesFallbackJSON
 		handlers.writeError = filesFallbackError
 	}
+	// 默认在 handler 内创建一个默认限流器（30/min、并发2），attachments 与 drive 上传共享同一实例；
+	// 多实例要共享桶时由 FilesDeps.UploadLimiter 注入同一个指针。时钟与 handler 的 Now 对齐。
+	if deps.UploadLimiter != nil {
+		handlers.uploadLimiter = deps.UploadLimiter
+	} else {
+		handlers.uploadLimiter = NewUploadLimiter(handlers.now)
+	}
 	return handlers
 }
 
@@ -133,12 +148,15 @@ func NewChatAttachmentSource(service *files.Service) drive.AttachmentOpener {
 
 // Routes 返回文件域 pattern→handler 映射（本文件不注册路由；集成任务逐个 mux.Handle）。
 //
-// 注意：GET /attachments/usage 与 GET /attachments/{id} 的静态段/通配段不冲突——
-// Go 1.22 ServeMux 按「更具体模式优先」匹配，与注册顺序无关。
+// 注意：GET /attachments/usage、GET /attachments/cleanup-preview 与 GET /attachments/{id} 的
+// 静态段/通配段不冲突——Go 1.22 ServeMux 按「更具体模式优先」匹配，与注册顺序无关。
+// 两个 cleanup 路由是 app-only：router.go 在 authMiddleware 内另外单独套 appOnly（不能只依赖本表）。
 func (h *FilesHandlers) Routes() map[string]http.Handler {
 	return map[string]http.Handler{
 		"POST /attachments":          http.HandlerFunc(h.AttachmentUpload),
 		"GET /attachments/usage":     http.HandlerFunc(h.AttachmentUsage),
+		filesRouteCleanupPreview:     http.HandlerFunc(h.AttachmentCleanupPreview),
+		filesRouteCleanup:            http.HandlerFunc(h.AttachmentCleanup),
 		"GET /attachments/{id}":      http.HandlerFunc(h.AttachmentDownload),
 		"DELETE /attachments/{id}":   http.HandlerFunc(h.AttachmentDelete),
 		"GET /drive":                 http.HandlerFunc(h.DriveList),
@@ -684,6 +702,8 @@ func filesConflictMessage(reason string) string {
 		return "附件已被消息引用，不能取消"
 	case files.ReasonAttachmentAlreadyUsed:
 		return "附件已被其它消息使用"
+	case files.ReasonUploadIDReuse:
+		return "上传幂等键已用于不同上传或该上传已失效"
 	default:
 		return "附件状态冲突"
 	}
@@ -760,6 +780,14 @@ func (h *FilesHandlers) AttachmentUpload(w http.ResponseWriter, r *http.Request)
 	if !h.requireFiles(w, r) {
 		return
 	}
+	if h.uploadLimiter != nil {
+		lease, denial := h.uploadLimiter.acquire(principal.AccountID)
+		if denial != nil {
+			h.writeError(w, r, uploadLimitError(denial))
+			return
+		}
+		defer lease.Release()
+	}
 	fileName, found, apiErr := filesSingleHeader(r, filesHeaderFileName, files.ReasonDuplicateFileNameHeader)
 	if apiErr != nil {
 		h.writeError(w, r, apiErr)
@@ -769,12 +797,22 @@ func (h *FilesHandlers) AttachmentUpload(w http.ResponseWriter, r *http.Request)
 		h.writeError(w, r, filesInvalidRequest(filesHeaderFileName, files.ReasonMissingFileName, "缺少文件名"))
 		return
 	}
+	uploadID, uploadIDFound, uploadIDErr := filesSingleHeader(r, filesHeaderUploadID, files.ReasonDuplicateUploadIDHeader)
+	if uploadIDErr != nil {
+		h.writeError(w, r, uploadIDErr)
+		return
+	}
+	if uploadIDFound && !files.ValidUploadID(uploadID) {
+		h.writeError(w, r, filesInvalidRequest(filesHeaderUploadID, files.ReasonInvalidUploadID, "X-Upload-Id 不合法"))
+		return
+	}
 
 	attachment, usage, err := h.deps.Files.Upload(r.Context(), files.UploadInput{
 		OwnerAccountID: principal.AccountID,
 		RawFileName:    fileName,
 		ContentLength:  r.ContentLength,
 		Body:           r.Body,
+		UploadID:       uploadID,
 	})
 	if err != nil {
 		h.writeError(w, r, filesAPIError(err))
@@ -992,6 +1030,14 @@ func (h *FilesHandlers) DriveUploadFile(w http.ResponseWriter, r *http.Request) 
 	}
 	if !h.requireDrive(w, r) {
 		return
+	}
+	if h.uploadLimiter != nil {
+		lease, denial := h.uploadLimiter.acquire(principal.AccountID)
+		if denial != nil {
+			h.writeError(w, r, uploadLimitError(denial))
+			return
+		}
+		defer lease.Release()
 	}
 	fileName, found, apiErr := filesSingleHeader(r, filesHeaderFileName, files.ReasonDuplicateFileNameHeader)
 	if apiErr != nil {

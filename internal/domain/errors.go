@@ -50,6 +50,16 @@ const (
 	// 社交域（R1 仅在 dm_user 占位拒绝时使用；好友判定归 R2/02）。
 	CodeDMNotAllowed = "dm_not_allowed"
 
+	// 群聊一期（group-chat-contract v1 §6）。
+	CodeInvalidGroupName    = "invalid_group_name"
+	CodeInvalidMember       = "invalid_member"
+	CodeNotGroupOwner       = "not_group_owner"
+	CodeGroupNotFound       = "group_not_found"
+	CodeAlreadyMember       = "already_member"
+	CodeMemberLimitExceeded = "member_limit_exceeded"
+	CodeAgentInviteDisabled = "agent_invite_disabled"
+	CodeCannotRemoveOwner   = "cannot_remove_owner"
+
 	// agent/harness 域（草案 §1.5）。
 	CodeAgentNotFound         = "agent_not_found"
 	CodeAgentVisibilityDenied = "agent_visibility_denied"
@@ -219,6 +229,48 @@ func ErrRateLimited(retryAfterMs int64) *Error {
 // ErrInternal 把未预期错误包装为 500 internal（原因只进日志）。
 func ErrInternal(cause error) *Error {
 	return NewError(CodeInternal, "服务器内部错误").WithCause(cause)
+}
+
+// ---- 群聊一期错误构造器（group-chat-contract v1 §6） ----
+
+// ErrGroupNotFound 是群不存在/已解散/调用者非成员的统一 404（不泄露群存在性）。
+func ErrGroupNotFound() *Error {
+	return NewError(CodeGroupNotFound, "群不存在或不可见")
+}
+
+// ErrInvalidGroupName 表示群名 trim 后为空、超 40 码点或含控制字符。
+func ErrInvalidGroupName() *Error {
+	return NewError(CodeInvalidGroupName, "群名需为 1–40 个字符且不能含控制字符").WithField("name")
+}
+
+// ErrInvalidMember 表示 agent 不存在/不属于调用者/已删除或成员参数非法。
+func ErrInvalidMember() *Error {
+	return NewError(CodeInvalidMember, "成员参数非法").WithField("agentId")
+}
+
+// ErrNotGroupOwner 表示调用者是群成员但不是 owner。
+func ErrNotGroupOwner() *Error {
+	return NewError(CodeNotGroupOwner, "只有群主可以执行该操作")
+}
+
+// ErrAlreadyMember 表示 agent 已是该群活跃成员。
+func ErrAlreadyMember() *Error {
+	return NewError(CodeAlreadyMember, "该成员已在群中")
+}
+
+// ErrMemberLimitExceeded 表示群成员（account+agent 合计）超过本群上限或服务端硬上限。
+func ErrMemberLimitExceeded() *Error {
+	return NewError(CodeMemberLimitExceeded, "群成员数量已达上限")
+}
+
+// ErrAgentInviteDisabled 表示群设置关闭了 agent 邀请。
+func ErrAgentInviteDisabled() *Error {
+	return NewError(CodeAgentInviteDisabled, "该群已关闭 agent 邀请")
+}
+
+// ErrCannotRemoveOwner 表示 owner 不可被移除（只能解散）。
+func ErrCannotRemoveOwner() *Error {
+	return NewError(CodeCannotRemoveOwner, "群主不可被移除")
 }
 
 // ---- P5 接入域（harness / agent）错误构造器：固定文案集中在此，避免各 handler 漂移。 ----

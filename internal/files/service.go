@@ -7,8 +7,10 @@ package files
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"log/slog"
 	"os"
@@ -101,6 +103,10 @@ func (s *Service) DataDir() string {
 //  5. fsync → rename 到 files/<id>；
 //  6. WithinTx 内 SUM(size) 复检配额 + INSERT files 行；失败删 blob 补偿；
 //  7. 返回 pending 附件（expiresAt=now+TTL）与最新 usage。
+//
+// 可选 UploadID（X-Upload-Id）非空时：先按 (属主, uploadID) 幂等查重；命中则返回同一 pending 附件与
+// 当前 usage（不重新计 quota）；同 key 请求指纹（decoded filename + ContentLength + body sha256）不同 → 409
+// upload_id_reuse；过期/删除 → 404；已 attached → 409。并发同 key 在事务内二次查重 + 唯一索引兜底。
 func (s *Service) Upload(ctx context.Context, in UploadInput) (*Attachment, Usage, error) {
 	owner := strings.TrimSpace(in.OwnerAccountID)
 	if owner == "" {
@@ -108,6 +114,10 @@ func (s *Service) Upload(ctx context.Context, in UploadInput) (*Attachment, Usag
 	}
 	if in.Body == nil {
 		return nil, Usage{}, &InvalidRequestError{Field: "body", Reason: ReasonContentLengthMismatch}
+	}
+	uploadID := strings.TrimSpace(in.UploadID)
+	if uploadID != "" && !ValidUploadID(uploadID) {
+		return nil, Usage{}, &InvalidRequestError{Field: "X-Upload-Id", Reason: ReasonInvalidUploadID}
 	}
 
 	rawName := DecodeFileName(in.RawFileName)
@@ -127,12 +137,35 @@ func (s *Service) Upload(ctx context.Context, in UploadInput) (*Attachment, Usag
 		return nil, Usage{}, &TooLargeError{LimitBytes: s.cfg.FileMaxBytes}
 	}
 
+	// 幂等快路径（X-Upload-Id 可选）：命中已有 pending 且请求内容一致 → 原样返回同一 file/当前 usage，
+	// 不读幂等配额、不新增 file 行。并发同 key 的竞态在下面事务内再查一次并用唯一索引兜底。
+	if uploadID != "" {
+		existing, err := s.repo.LookupUpload(ctx, owner, uploadID)
+		if err != nil {
+			return nil, Usage{}, fmt.Errorf("files: 按 upload_id 查找附件: %w", err)
+		}
+		if existing != nil {
+			return s.replayExistingUpload(ctx, existing, rawName, name, declared, in.Body)
+		}
+	}
+
 	// 配额快路径：在收字节前尽量拒绝，避免先收 100 MiB 再报配额不足（S5 §3.1 步 5）。
 	fastUsage, err := s.repo.Usage(ctx, owner)
 	if err != nil {
 		return nil, Usage{}, fmt.Errorf("files: 读取附件用量: %w", err)
 	}
 	if fastUsage.UsedBytes+declared > s.cfg.QuotaBytes {
+		// 与同 key 的另一个请求交错时：LOOKUP 可能发生在对方提交之前，而用量读取已看到对方的新行。
+		// 配额快路径拒绝前再查一次 upload_id；若这时已命中，就按幂等重放返回（不能再误报 413）。
+		if uploadID != "" {
+			existing, lookupErr := s.repo.LookupUpload(ctx, owner, uploadID)
+			if lookupErr != nil {
+				return nil, Usage{}, fmt.Errorf("files: 配额拒绝前重查 upload_id: %w", lookupErr)
+			}
+			if existing != nil {
+				return s.replayExistingUpload(ctx, existing, rawName, name, declared, in.Body)
+			}
+		}
 		return nil, Usage{}, &QuotaError{
 			Scope:      ScopeAttachments,
 			UsedBytes:  fastUsage.UsedBytes,
@@ -145,9 +178,21 @@ func (s *Service) Upload(ctx context.Context, in UploadInput) (*Attachment, Usag
 		return nil, Usage{}, err
 	}
 	partPath := s.dirs.partPath(id)
-	actual, err := writePart(partPath, in.Body, declared)
+	var (
+		bodyReader io.Reader = in.Body
+		hasher     hash.Hash
+	)
+	if uploadID != "" {
+		hasher = sha256.New()
+		bodyReader = io.TeeReader(in.Body, hasher)
+	}
+	actual, err := writePart(partPath, bodyReader, declared)
 	if err != nil {
 		return nil, Usage{}, err
+	}
+	fingerprint := ""
+	if hasher != nil {
+		fingerprint = uploadFingerprint(rawName, declared, hasher.Sum(nil))
 	}
 
 	finalPath := s.dirs.attachmentPath(id)
@@ -158,18 +203,39 @@ func (s *Service) Upload(ctx context.Context, in UploadInput) (*Attachment, Usag
 	nowMS := s.now().UnixMilli()
 	expiresAt := nowMS + s.cfg.PendingTTL.Milliseconds()
 	attachment := &Attachment{
-		ID:             id,
-		OwnerAccountID: owner,
-		Name:           name,
-		Size:           actual,
-		MIME:           MIMEOf(name),
-		Status:         StatusPending,
-		CreatedAt:      nowMS,
-		ExpiresAt:      &expiresAt,
+		ID:                id,
+		OwnerAccountID:    owner,
+		Name:              name,
+		Size:              actual,
+		MIME:              MIMEOf(name),
+		Status:            StatusPending,
+		CreatedAt:         nowMS,
+		ExpiresAt:         &expiresAt,
+		UploadID:          uploadID,
+		UploadFingerprint: fingerprint,
 	}
 
 	usage := Usage{QuotaBytes: s.cfg.QuotaBytes}
+	var reused *Attachment
 	err = s.repo.WithinTx(ctx, func(tx Tx) error {
+		// 事务内二次查 upload_id：并发同 key 的另一个请求可能已在本次写盘期间提交；
+		// 此时不再计配额/不 INSERT，提交后删掉本次临时 blob 并返回已存在的那一份。
+		if uploadID != "" {
+			existing, lookupErr := tx.LookupUpload(ctx, owner, uploadID)
+			if lookupErr != nil {
+				return fmt.Errorf("files: 事务内按 upload_id 查找附件: %w", lookupErr)
+			}
+			if existing != nil {
+				if stateErr := uploadReplayState(existing, s.now().UnixMilli()); stateErr != nil {
+					return stateErr
+				}
+				if existing.Name != name || existing.Size != declared || existing.UploadFingerprint != fingerprint {
+					return &ConflictError{Reason: ReasonUploadIDReuse}
+				}
+				reused = existing
+				return nil
+			}
+		}
 		txUsage, err := tx.AccountUsage(ctx, owner)
 		if err != nil {
 			return fmt.Errorf("files: 事务内读取附件用量: %w", err)
@@ -197,7 +263,44 @@ func (s *Service) Upload(ctx context.Context, in UploadInput) (*Attachment, Usag
 		}
 		return nil, Usage{}, err
 	}
+	if reused != nil {
+		if removeErr := removeFile(finalPath); removeErr != nil {
+			s.log.Warn("幂等重放后删除冗余 blob 失败（留待对账回收）", "file_id", id, "err", removeErr)
+		}
+		usage, err = s.Usage(ctx, owner)
+		if err != nil {
+			return nil, Usage{}, err
+		}
+		return reused, usage, nil
+	}
 	return attachment, usage, nil
+}
+
+// replayExistingUpload 处理 X-Upload-Id 命中的已有上传：状态（404/409）→请求内容指纹（409）→
+// 当前 usage 原样返回；不新增 file 行、不重复计配额。调用方负责不得再写本次请求的 blob/行。
+func (s *Service) replayExistingUpload(
+	ctx context.Context, existing *Attachment, rawName, name string, declared int64, body io.Reader,
+) (*Attachment, Usage, error) {
+	if err := uploadReplayState(existing, s.now().UnixMilli()); err != nil {
+		return nil, Usage{}, err
+	}
+	// 先用已存 sanitized name/size 快速拒绝明显不同的请求；raw filename + bytes 的完整比对在
+	// digest 后做（同 key 不同请求体一律 409 upload_id_reuse）。
+	if existing.Name != name || existing.Size != declared {
+		return nil, Usage{}, &ConflictError{Reason: ReasonUploadIDReuse}
+	}
+	digest, err := digestUploadBody(body, declared)
+	if err != nil {
+		return nil, Usage{}, err
+	}
+	if uploadFingerprint(rawName, declared, digest) != existing.UploadFingerprint {
+		return nil, Usage{}, &ConflictError{Reason: ReasonUploadIDReuse}
+	}
+	usage, err := s.Usage(ctx, existing.OwnerAccountID)
+	if err != nil {
+		return nil, Usage{}, err
+	}
+	return existing, usage, nil
 }
 
 // Usage 返回账号附件用量（pending+attached，不含网盘）。

@@ -27,7 +27,7 @@ const (
 	initMigrationStmtCount = 82
 	// schemaTableCount 是 schema v4 的口径（登录系统 v0.4 §9.2）；schemaIndexCount 含 v5 新增索引。
 	schemaTableCount = 27
-	schemaIndexCount = 53 // v5: idx_conversations_updated；v6: ux_harnesses_device_active
+	schemaIndexCount = 54 // v5: idx_conversations_updated；v6: ux_harnesses_device_active；v9: ux_files_owner_upload_id
 )
 
 var (

@@ -327,6 +327,16 @@ func (r *Repo) GetConversation(ctx context.Context, conversationID, accountID, d
 	if err != nil {
 		return domain.Conversation{}, err
 	}
+	var groupSettings *domain.GroupSettings
+	if row.conversation == domain.ConversationGroup {
+		groupSettings, err = loadGroupSettings(ctx, r.db, conversationID)
+		if err != nil {
+			return domain.Conversation{}, err
+		}
+		if groupSettings == nil {
+			groupSettings = defaultGroupSettings()
+		}
+	}
 	readSeq, err := deviceReadSeq(ctx, r.db, accountID, deviceID, conversationID)
 	if err != nil {
 		return domain.Conversation{}, err
@@ -341,6 +351,7 @@ func (r *Repo) GetConversation(ctx context.Context, conversationID, accountID, d
 	}
 	conv := row.base()
 	conv.Members = members
+	conv.Settings = groupSettings
 	conv.ReadSeq = readSeq
 	conv.Unread = unread
 	conv.LastMessage = lastMessage
@@ -455,7 +466,9 @@ VALUES (?, ?, ?, ?, ?, NULL, NULL)`, id, member.Kind, member.ID, role, cmd.Now);
 // ListConversations 按 updatedAt DESC、conversationId ASC 做游标分页（S2 `6.3 / 草案 `4.7）。
 // 主查询只取页行（不再带相关 unread 子查询）；未读由 loadUnreadCountsBatch 对「本页 ≤200 个会话」
 // 一次聚合，谓词与 countUnread 的权威精确口径完全一致（不估算）。成员与 lastMessage 批量回填。
-// 排序表达式 CASE... 与迁移 0002 的 idx_conversations_updated 表达式索引完全一致。
+// 排序表达式 CASE... 与迁移 0002 的 idx_conversations_updated 表达式索引完全一致；
+// 主查询由账号活跃成员索引（idx_members_member）驱动，先圈定本账号会话再回表/排序，
+// 不再从全局 idx_conversations_updated 逐个扫描其他账号的索引项（见 listConversationsPageQuery）。
 func (r *Repo) ListConversations(ctx context.Context, accountID, deviceID string, after *domain.ConversationCursor, limit int) ([]domain.Conversation, bool, error) {
 	var (
 		conversations []domain.Conversation
@@ -472,41 +485,51 @@ func (r *Repo) ListConversations(ctx context.Context, accountID, deviceID string
 	return conversations, hasMore, nil
 }
 
+// conversationUpdatedExprSQL 是列表排序的 updatedAt 表达式（与迁移0002 idx_conversations_updated 相同）。
+const conversationUpdatedExprSQL = `CASE WHEN c.last_message_at IS NULL OR c.last_message_at < c.created_at THEN c.created_at ELSE c.last_message_at END`
+
+// listConversationsPageQuery 返回 ListConversations 的账号优先页查询 SQL 和参数。
+// 以 conversation_members 的 idx_members_member 为驱动表（CROSS JOIN 固定外层，防规划器回退为
+// 全局 idx_conversations_updated 扫描）；只取该账号的活跃成员会话，再 JOIN conversations 后排序。
+// 仅做读取，过滤/游标/排序语义与原 EXISTS 版本相同。单独抽出以便 EXPLAIN 计划回归测试。
+func listConversationsPageQuery(accountID, deviceID string, after *domain.ConversationCursor, limit int) (string, []any) {
+	if limit <= 0 {
+		limit = domain.DefaultPageLimit
+	}
+	var builder strings.Builder
+	builder.WriteString(`
+SELECT c.id, c.type, c.dm_key, c.title, c.avatar, c.created_by, c.created_at, c.last_seq, c.last_message_at, c.deleted_at,
+       COALESCE(cur.seq, 0) AS read_seq,
+       `)
+	builder.WriteString(conversationUpdatedExprSQL)
+	builder.WriteString(` AS updated_at
+FROM conversation_members mem INDEXED BY idx_members_member
+CROSS JOIN conversations c ON c.id = mem.conversation_id
+LEFT JOIN cursors cur ON cur.conversation_id = c.id AND cur.account_id = ? AND cur.device_id = ?
+WHERE c.deleted_at IS NULL
+  AND mem.member_kind = 'account' AND mem.member_id = ? AND mem.left_at IS NULL`)
+	args := []any{accountID, deviceID, accountID}
+	if after != nil {
+		builder.WriteString(` AND (`)
+		builder.WriteString(conversationUpdatedExprSQL)
+		builder.WriteString(` < ? OR (`)
+		builder.WriteString(conversationUpdatedExprSQL)
+		builder.WriteString(` = ? AND c.id > ?))`)
+		args = append(args, after.UpdatedAt, after.UpdatedAt, after.ID)
+	}
+	builder.WriteString(` ORDER BY updated_at DESC, c.id ASC LIMIT ?`)
+	args = append(args, limit+1)
+	return builder.String(), args
+}
+
 // listConversationsSnapshot 在调用方给定的读快照 Querier 上完成 ListConversations 的页查询、
 // 页内未读批量算、成员与 lastMessage（全部读同一快照，SERVER-06）。
 func (r *Repo) listConversationsSnapshot(ctx context.Context, q Querier, accountID, deviceID string, after *domain.ConversationCursor, limit int) ([]domain.Conversation, bool, error) {
 	if limit <= 0 {
 		limit = domain.DefaultPageLimit
 	}
-	// updatedAt = max(createdAt, last_message_at)：schema 无 updated_at 列，统一按该表达式排序。
-	const updatedExpr = `CASE WHEN c.last_message_at IS NULL OR c.last_message_at < c.created_at THEN c.created_at ELSE c.last_message_at END`
-
-	var builder strings.Builder
-	builder.WriteString(`
-SELECT c.id, c.type, c.dm_key, c.title, c.avatar, c.created_by, c.created_at, c.last_seq, c.last_message_at, c.deleted_at,
-       COALESCE(cur.seq, 0) AS read_seq,
-       `)
-	builder.WriteString(updatedExpr)
-	builder.WriteString(` AS updated_at
-FROM conversations c
-LEFT JOIN cursors cur ON cur.conversation_id = c.id AND cur.account_id = ? AND cur.device_id = ?
-WHERE c.deleted_at IS NULL
-  AND EXISTS (SELECT 1 FROM conversation_members mem
-              WHERE mem.conversation_id = c.id AND mem.member_kind = 'account'
-                AND mem.member_id = ? AND mem.left_at IS NULL)`)
-	args := []any{accountID, deviceID, accountID}
-	if after != nil {
-		builder.WriteString(` AND (`)
-		builder.WriteString(updatedExpr)
-		builder.WriteString(` < ? OR (`)
-		builder.WriteString(updatedExpr)
-		builder.WriteString(` = ? AND c.id > ?))`)
-		args = append(args, after.UpdatedAt, after.UpdatedAt, after.ID)
-	}
-	builder.WriteString(` ORDER BY updated_at DESC, c.id ASC LIMIT ?`)
-	args = append(args, limit+1)
-
-	rows, err := q.queryContext(ctx, builder.String(), args...)
+	query, args := listConversationsPageQuery(accountID, deviceID, after, limit)
+	rows, err := q.queryContext(ctx, query, args...)
 	if err != nil {
 		return nil, false, fmt.Errorf("store: 查询会话列表: %w", err)
 	}
@@ -568,6 +591,19 @@ WHERE c.deleted_at IS NULL
 	if err != nil {
 		return nil, false, err
 	}
+	groupConversationIDs := make([]string, 0)
+	for i := range summaries {
+		if summaries[i].conversation.Type == domain.ConversationGroup {
+			groupConversationIDs = append(groupConversationIDs, summaries[i].conversation.ConversationID)
+		}
+	}
+	var settingsByConversation map[string]*domain.GroupSettings
+	if len(groupConversationIDs) > 0 {
+		settingsByConversation, err = loadGroupSettingsBatch(ctx, q, groupConversationIDs)
+		if err != nil {
+			return nil, false, err
+		}
+	}
 	previews, err := loadLastMessagesBatch(ctx, q, conversationIDs)
 	if err != nil {
 		return nil, false, err
@@ -577,6 +613,12 @@ WHERE c.deleted_at IS NULL
 		conv := summary.conversation
 		if members, ok := membersByConversation[conv.ConversationID]; ok {
 			conv.Members = members
+		}
+		if conv.Type == domain.ConversationGroup {
+			conv.Settings = settingsByConversation[conv.ConversationID]
+			if conv.Settings == nil {
+				conv.Settings = defaultGroupSettings()
+			}
 		}
 		conv.LastMessage = previews[conv.ConversationID]
 		conversations = append(conversations, conv)
@@ -669,11 +711,10 @@ SELECT c.id, c.type, c.dm_key, c.title, c.avatar, c.created_by, c.created_at, c.
        `)
 	builder.WriteString(updatedExpr)
 	builder.WriteString(` AS updated_at
-FROM conversations c
+FROM conversation_members mem INDEXED BY idx_members_member
+CROSS JOIN conversations c ON c.id = mem.conversation_id
 WHERE c.deleted_at IS NULL
-  AND EXISTS (SELECT 1 FROM conversation_members mem
-              WHERE mem.conversation_id = c.id AND mem.member_kind = 'account'
-                AND mem.member_id = ? AND mem.left_at IS NULL)
+  AND mem.member_kind = 'account' AND mem.member_id = ? AND mem.left_at IS NULL
 ORDER BY updated_at DESC, c.id ASC LIMIT ?`)
 	rows, err := q.queryContext(ctx, builder.String(), accountID, limit+1)
 	if err != nil {
@@ -710,9 +751,28 @@ ORDER BY updated_at DESC, c.id ASC LIMIT ?`)
 	if err != nil {
 		return nil, false, err
 	}
+	groupConversationIDs := make([]string, 0)
+	for i := range conversations {
+		if conversations[i].Type == domain.ConversationGroup {
+			groupConversationIDs = append(groupConversationIDs, conversations[i].ConversationID)
+		}
+	}
+	var settingsByConversation map[string]*domain.GroupSettings
+	if len(groupConversationIDs) > 0 {
+		settingsByConversation, err = loadGroupSettingsBatch(ctx, q, groupConversationIDs)
+		if err != nil {
+			return nil, false, err
+		}
+	}
 	for i := range conversations {
 		if members, ok := membersByConversation[conversations[i].ConversationID]; ok {
 			conversations[i].Members = members
+		}
+		if conversations[i].Type == domain.ConversationGroup {
+			conversations[i].Settings = settingsByConversation[conversations[i].ConversationID]
+			if conversations[i].Settings == nil {
+				conversations[i].Settings = defaultGroupSettings()
+			}
 		}
 	}
 	return conversations, hasMore, nil

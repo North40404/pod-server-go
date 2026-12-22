@@ -88,6 +88,8 @@ type TxRepository interface {
 	PurgeDevice(ctx context.Context, accountID, deviceID string) (int, error)
 	// DetachAgentsByDevice 把该设备 harness 当前承载的 agent 全部置 detached（设备吊销级联）。
 	DetachAgentsByDevice(ctx context.Context, accountID, deviceID string, now int64) (int, error)
+	// UpdateAccountProfile 在事务内更新本人账号的昵称/头像（已校验的值）。
+	UpdateAccountProfile(ctx context.Context, accountID, nickname, avatar string) error
 	// BumpRev 在事务内递增结构 rev 并返回新值（设备吊销/删除后其他设备据此刷新）。
 	BumpRev(ctx context.Context, now int64) (int64, error)
 	// CountAccounts 在事务内统计活动账号数（maxAccounts 与首账号例外的竞态兜底）。
@@ -316,6 +318,11 @@ func (r *storeTxRepository) PurgeDevice(ctx context.Context, accountID, deviceID
 // DetachAgentsByDevice 实现 TxRepository。
 func (r *storeTxRepository) DetachAgentsByDevice(ctx context.Context, accountID, deviceID string, now int64) (int, error) {
 	return store.DetachAgentsByDevice(ctx, r.tx, accountID, deviceID, now)
+}
+
+// UpdateAccountProfile 实现 TxRepository。
+func (r *storeTxRepository) UpdateAccountProfile(ctx context.Context, accountID, nickname, avatar string) error {
+	return store.UpdateAccountProfile(ctx, r.tx, accountID, nickname, avatar)
 }
 
 // BumpRev 实现 TxRepository。

@@ -21,10 +21,15 @@ func TestHarnessActiveUniqueIndexMigrationFromV5(t *testing.T) {
 		t.Fatalf("新库应有 schema_migrations(6)，实际 %d", got)
 	}
 
-	// 回到 v5：删 v6 索引/迁移记录，并把 h1 同设备的另外两条 active harness（旧 bug 遗留）写入。
+	// 回到 v5：删 v6 索引/迁移记录与 v7 列，并把 h1 同设备的另外两条 active harness（旧 bug 遗留）写入。
 	for _, stmt := range []string{
 		"DROP INDEX " + indexName,
-		"DELETE FROM schema_migrations WHERE version = 6",
+		"ALTER TABLE conversations DROP COLUMN messages_floor_seq",
+		"ALTER TABLE group_settings DROP COLUMN agent_invite_enabled",
+		"DROP INDEX ux_files_owner_upload_id",
+		"ALTER TABLE files DROP COLUMN upload_fingerprint",
+		"ALTER TABLE files DROP COLUMN upload_id",
+		"DELETE FROM schema_migrations WHERE version IN (6, 7, 8, 9)",
 		"PRAGMA user_version = 5",
 	} {
 		if _, err := f.db.sql.ExecContext(ctx, stmt); err != nil {

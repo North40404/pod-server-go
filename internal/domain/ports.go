@@ -164,3 +164,89 @@ func (c Clock) nowOr() time.Time {
 
 // NowMillis 返回当前 UTC 毫秒（由注入 Clock 决定）。
 func (c Clock) NowMillis() int64 { return c.nowOr().UnixMilli() }
+
+// ---- 群聊一期端口（group-chat-contract v1） ----
+
+// GroupSettingsPatch 是 PATCH /groups/{gid}/settings 的已校验补丁；nil 表示未提供该字段。
+// 仅允许 userInvitePolicy / agentInviteEnabled 两项；maxMembers 一期不可改。
+type GroupSettingsPatch struct {
+	UserInvitePolicy   *string
+	AgentInviteEnabled *bool
+}
+
+// CreateGroupInput 是 POST /groups 的领域入参（已由 API 层从 JSON 解析）。
+type CreateGroupInput struct {
+	Name     string
+	AgentIDs []string
+	Settings GroupSettingsPatch
+}
+
+// CreateGroupCommand 是 GroupRepo.CreateGroup 的入参。
+type CreateGroupCommand struct {
+	OwnerAccountID     string
+	ViewerDeviceID     string
+	Name               string
+	AgentIDs           []string
+	UserInvitePolicy   string
+	AgentInviteEnabled bool
+	MaxMembers         int
+	HardMaxMembers     int
+	Now                int64
+}
+
+// RenameGroupCommand 是 GroupRepo.RenameGroup 的入参。
+type RenameGroupCommand struct {
+	GroupID        string
+	ActorAccountID string
+	ViewerDeviceID string
+	Name           string
+	Now            int64
+}
+
+// UpdateGroupSettingsCommand 是 GroupRepo.UpdateGroupSettings 的入参。
+type UpdateGroupSettingsCommand struct {
+	GroupID            string
+	ActorAccountID     string
+	ViewerDeviceID     string
+	UserInvitePolicy   *string
+	AgentInviteEnabled *bool
+	Now                int64
+}
+
+// AddGroupAgentCommand 是 GroupRepo.AddGroupAgent 的入参。
+type AddGroupAgentCommand struct {
+	GroupID        string
+	ActorAccountID string
+	ViewerDeviceID string
+	AgentID        string
+	HardMaxMembers int
+	Now            int64
+}
+
+// RemoveGroupMemberCommand 是 GroupRepo.RemoveGroupMember 的入参。
+type RemoveGroupMemberCommand struct {
+	GroupID        string
+	ActorAccountID string
+	ViewerDeviceID string
+	MemberKind     string
+	MemberID       string
+	Now            int64
+}
+
+// DissolveGroupCommand 是 GroupRepo.DissolveGroup 的入参。
+type DissolveGroupCommand struct {
+	GroupID        string
+	ActorAccountID string
+	Now            int64
+}
+
+// GroupRepo 是群聊结构读写端口。全部成员/owner/agent-owner/人数上限判定必须在同一写事务内完成
+// （access/group 唯一权限判定点）；返回的 *Error 直接是协议错误；Conversation 是读前投影。
+type GroupRepo interface {
+	CreateGroup(ctx context.Context, cmd CreateGroupCommand) (Conversation, int64, error)
+	RenameGroup(ctx context.Context, cmd RenameGroupCommand) (Conversation, int64, error)
+	UpdateGroupSettings(ctx context.Context, cmd UpdateGroupSettingsCommand) (Conversation, int64, error)
+	AddGroupAgent(ctx context.Context, cmd AddGroupAgentCommand) (Conversation, int64, error)
+	RemoveGroupMember(ctx context.Context, cmd RemoveGroupMemberCommand) (Conversation, int64, error)
+	DissolveGroup(ctx context.Context, cmd DissolveGroupCommand) (int64, error)
+}

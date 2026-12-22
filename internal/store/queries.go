@@ -94,6 +94,25 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	return nil
 }
 
+// UpdateAccountProfile 更新账号可变公开资料（昵称/头像）。仅活动账号可写；调用方在同一
+// 写事务内向它传入已校验的 nickname/avatar，并在之后 BumpRev。
+func UpdateAccountProfile(ctx context.Context, q Querier, accountID, nickname, avatar string) error {
+	res, err := q.execContext(ctx,
+		`UPDATE accounts SET nickname = ?, avatar = ? WHERE id = ? AND deleted_at IS NULL`,
+		nickname, avatar, accountID)
+	if err != nil {
+		return fmt.Errorf("store: 更新账号 %q 资料: %w", accountID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: 读取账号 %q 资料更新行数: %w", accountID, err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("store: 活动账号 %q 不存在: %w", accountID, ErrNotFound)
+	}
+	return nil
+}
+
 // IsUniqueViolation 判断底层错误是否为 SQLite 唯一约束冲突（主键/唯一索引）。
 //
 // modernc.org/sqlite 的驱动错误文本包含 "UNIQUE constraint failed"（不同版本措辞稳定），

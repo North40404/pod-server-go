@@ -57,8 +57,16 @@ type Repository interface {
 	// LoadAttachment 按主键读取附件行（含 deleted_at 非空的行，由 Service 判定不可见）。
 	LoadAttachment(ctx context.Context, fileID string) (*Attachment, error)
 
+	// LookupUpload 按 (owner_account_id, upload_id) 查找附件行（含 deleted/expired/attached 行，
+	// 由 Service 判定重放语义）；未命中返回 (nil,nil)。uploadID 为空返回 (nil,nil)。
+	LookupUpload(ctx context.Context, ownerAccountID, uploadID string) (*Attachment, error)
+
 	// Usage 返回账号 pending+attached 的字节数与文件数（deleted_at IS NULL）。
 	Usage(ctx context.Context, accountID string) (Usage, error)
+
+	// CleanupStats 用单语句快照返回 cleanup preview 的三桶计数/字节与全部存活 usage。
+	// 三桶只算 owner+storage_area=permanent+deleted_at IS NULL；usage 含 buffer pending。
+	CleanupStats(ctx context.Context, accountID string, cutoffAt int64) (CleanupStats, error)
 
 	// ReferencedConversationMember 判断 accountID 是否是「引用该附件的某条消息所在会话」
 	// 的当前成员（attached 附件的跨账号下载授权依据，S2 §5.5）。
@@ -80,8 +88,15 @@ type Tx interface {
 	// GetAttachment 在事务内按主键读取附件行（未命中返回 nil, nil）。
 	GetAttachment(ctx context.Context, fileID string) (*Attachment, error)
 
+	// LookupUpload 在事务内按 (owner_account_id, upload_id) 查找附件行（未命中 nil,nil）。
+	LookupUpload(ctx context.Context, ownerAccountID, uploadID string) (*Attachment, error)
+
 	// AccountUsage 在事务内读取账号用量（配额复检，S2 §6.7）。
 	AccountUsage(ctx context.Context, accountID string) (Usage, error)
+
+	// ListCleanupCandidates 在 cleanup 的 BEGIN IMMEDIATE 事务内按当前 cutoffAt/scope 选出 eligible 行：
+	// owner_account_id + storage_area=permanent + deleted_at IS NULL，按 created_at 切桶（不 JOIN 引用表）。
+	ListCleanupCandidates(ctx context.Context, ownerAccountID, scope string, cutoffAt int64) ([]*Attachment, error)
 
 	// InsertAttachment 插入 pending 附件行（storage_area='buffer'，ref_count=0）。
 	InsertAttachment(ctx context.Context, attachment *Attachment) error

@@ -25,6 +25,8 @@ type Deps struct {
 	Auth AuthDeps
 	// Conv 是会话/消息 handler 依赖。
 	Conv ConvDeps
+	// Groups 是群聊管理端点依赖（group-chat-contract v1）。
+	Groups GroupDeps
 	// Files 是附件/网盘 handler 依赖。
 	Files FilesDeps
 	// Stream 是 GET /stream 的 SSE 握手依赖。
@@ -48,7 +50,9 @@ type Deps struct {
 //
 // app-only（再套 RequireRole(app)）：POST /auth/pairings、PATCH/DELETE /auth/devices/{deviceId}、
 // POST /auth/devices/{deviceId}/purge、
-// POST /auth/account/delete、GET /harnesses、POST/PATCH/DELETE /agents*（GET /agents 同）。
+// POST /auth/account/delete、GET /harnesses、POST/PATCH/DELETE /agents*（GET /agents 同）、
+// /groups*（群聊一期六个管理端点，见 group_handlers.go）。
+// GET /attachments/cleanup-preview 与 POST /attachments/cleanup（attachment-cleanup v0；单独套 appOnly）。
 // harness-only（再套 RequireRole(harness)）：POST /harnesses、PATCH /harnesses/{id}、
 // POST /harnesses/{id}/heartbeat、POST /agents/{id}/attach。
 func (s *Server) registerRoutes(mux *http.ServeMux) {
@@ -84,6 +88,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 		mux.Handle("POST /auth/token/rotate", s.authMiddleware(http.HandlerFunc(s.auth.RotateToken)))
 		mux.Handle("POST /auth/logout", s.authMiddleware(http.HandlerFunc(s.auth.Logout)))
 		mux.Handle("GET /auth/me", s.authMiddleware(http.HandlerFunc(s.auth.Me)))
+		mux.Handle("PATCH /auth/me", s.authMiddleware(s.appOnly(http.HandlerFunc(s.auth.UpdateProfile))))
 		// 找回公开（恢复口令 + 强限流）；注销仅 app（harness → 403 forbidden_role）。
 		mux.Handle("POST /auth/recover/challenge", http.HandlerFunc(s.auth.RecoverChallenge))
 		mux.Handle("POST /auth/recover", http.HandlerFunc(s.auth.Recover))
@@ -98,14 +103,27 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 		}
 	}
 
+	// ③-2 群聊一期管理端点（app-only；成员/owner 判定在 domain/store 事务）。
+	if s.groups != nil {
+		for pattern, handler := range s.groups.Routes() {
+			mux.Handle(pattern, s.authMiddleware(s.appOnly(handler)))
+		}
+	}
+
 	// ④ SSE（鉴权在 handler 前完成；补发读取经 StreamDeps.Replay 注入）。
 	if s.stream != nil {
 		mux.Handle("GET /stream", s.authMiddleware(s.stream))
 	}
 
-	// ⑤ 附件与网盘（全部需鉴权；静态段 /usage 由 ServeMux 的「更具体优先」匹配，无需注册顺序）。
+	// ⑤ 附件与网盘（全部需鉴权；静态段 /usage、/cleanup-preview 由 ServeMux 的「更具体优先」匹配，
+	// 无需注册顺序）。cleanup 两路由单独再套 appOnly：harness token 必须 403 forbidden_role，
+	// 不能只依赖 FilesHandlers.Routes 的 authMiddleware。
 	if s.files != nil {
 		for pattern, handler := range s.files.Routes() {
+			if pattern == filesRouteCleanupPreview || pattern == filesRouteCleanup {
+				mux.Handle(pattern, s.authMiddleware(s.appOnly(handler)))
+				continue
+			}
 			mux.Handle(pattern, s.authMiddleware(handler))
 		}
 	}

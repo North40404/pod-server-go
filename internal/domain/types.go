@@ -64,8 +64,16 @@ const (
 	TypingStop  = "stop"
 )
 
-// 群设置默认值口径（草案 §7.1；R1 不创建群，仅用于会话 DTO 的形状占位）。
+// 群设置默认值口径（group-chat-contract v1）：
+//   - userInvitePolicy 仅存储，一期无账号邀请 API；
+//   - maxMembers 是 account+agent 合计上限，一期固定默认 50；服务端另有可配置硬上限（默认 200）。
 const (
+	UserInvitePolicyOwnerOnly  = "owner_only"
+	UserInvitePolicyAllMembers = "all_members"
+	DefaultGroupMaxMembers     = 50
+	DefaultGroupHardMaxMembers = 200
+
+	// 旧协议常量保留供历史引用；一期 group-chat v1 不读取 join_policy。
 	JoinPolicyInviteOnly = "invite_only"
 	JoinPolicyRequest    = "request"
 	JoinPolicyClosed     = "closed"
@@ -157,14 +165,13 @@ type LastMessagePreview struct {
 	AttachmentCount int    `json:"attachmentCount"`
 }
 
-// GroupSettings 是群设置 DTO 形状占位（草案 §7.1；R1 不创建群，字段由 P4/04 实现填充）。
+// GroupSettings 是群会话唯一设置 DTO（group-chat-contract v1 §3）。
+// 只有这三个字段才是协议形状；成员/owner 角色由 Conversation.members 推导，
+// 不另加 memberCount/ownerAccountId 等平行字段。
 type GroupSettings struct {
-	MaxMembers   int    `json:"maxMembers"`
-	MaxAgents    int    `json:"maxAgents"`
-	MemberInvite bool   `json:"memberInvite"`
-	JoinPolicy   string `json:"joinPolicy"`
-	Visibility   string `json:"visibility"`
-	RulesVersion int64  `json:"rulesVersion"`
+	UserInvitePolicy   string `json:"userInvitePolicy"`
+	AgentInviteEnabled bool   `json:"agentInviteEnabled"`
+	MaxMembers         int    `json:"maxMembers"`
 }
 
 // Conversation 是会话摘要/详情共用 DTO（草案 §4.1/§4.7；unread/readSeq 为「当前设备」口径）。
@@ -200,6 +207,8 @@ type MessagePage struct {
 	HeadSeq        *int64    `json:"headSeq"`
 	TailSeq        *int64    `json:"tailSeq"`
 	LastSeq        int64     `json:"lastSeq"`
+	// RetainedFromSeq 是服务端当前仍可提供的最小 seq（= messages_floor_seq+1；无清理时 1）。
+	RetainedFromSeq int64 `json:"retainedFromSeq"`
 }
 
 // SendMessageResult 是发送响应（草案 §4.3）。

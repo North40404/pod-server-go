@@ -40,6 +40,13 @@ const (
 	ReasonAttachmentInUse = "attachment_in_use"
 	// ReasonAttachmentAlreadyUsed 表示 pending 附件已被其它消息绑定（409）。
 	ReasonAttachmentAlreadyUsed = "attachment_already_used"
+	// ReasonUploadIDReuse 表示同一个 X-Upload-Id 被不同请求内容复用，或该 key 对应的
+	// 上传已绑定/消耗（409 conflict）。
+	ReasonUploadIDReuse = "upload_id_reuse"
+	// ReasonInvalidUploadID 表示 X-Upload-Id 非 1–64 [A-Za-z0-9_-]。
+	ReasonInvalidUploadID = "invalid_upload_id"
+	// ReasonDuplicateUploadIDHeader 表示 X-Upload-Id 出现多次。
+	ReasonDuplicateUploadIDHeader = "duplicate_upload_id_header"
 
 	// ReasonMissingFileName 表示缺少 X-File-Name 头。
 	ReasonMissingFileName = "missing_file_name"
@@ -66,6 +73,8 @@ const (
 	ReasonInvalidDuration = "invalid_duration"
 	// ReasonInvalidPosition 表示 message_attachments.position 非法（0..9）。
 	ReasonInvalidPosition = "invalid_position"
+	// ReasonInvalidScope 表示 POST /attachments/cleanup 的 scope 不是三个冻结枚举之一。
+	ReasonInvalidScope = "invalid_scope"
 )
 
 // NotFoundError 表示附件不存在/过期/删除/不可见。
